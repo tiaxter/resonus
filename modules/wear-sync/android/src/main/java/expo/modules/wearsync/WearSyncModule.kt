@@ -1,0 +1,98 @@
+package expo.modules.wearsync
+
+import android.content.Context
+import android.net.Uri
+import com.google.android.gms.wearable.PutDataMapRequest
+import com.google.android.gms.wearable.Wearable
+import expo.modules.kotlin.modules.Module
+import expo.modules.kotlin.modules.ModuleDefinition
+import expo.modules.kotlin.records.Field
+import expo.modules.kotlin.records.Record
+
+/**
+ * What the watch needs to look like the phone. Only the dark appearance:
+ * the watch is always on true black, so the background tint, the light
+ * accent and the theme mode have nothing to say there.
+ */
+class ThemeRecord : Record {
+  /** `#RRGGBB`: the accent the dark appearance paints, wallpaper's included. */
+  @Field val accent: String = "#1DB954"
+  /** `round` | `pointier`. */
+  @Field val borderStyle: String = "round"
+  /** Settings › Appearance › Text size, as a factor (0.9 … 1.3). */
+  @Field val textScale: Double = 1.0
+}
+
+/**
+ * The active server, as the watch authenticates with it. Never the password
+ * itself unless the profile only works with it (cleartext auth, Ampache).
+ */
+class ServerRecord : Record {
+  @Field val serverUrl: String = ""
+  @Field val urls: List<String> = emptyList()
+  @Field val username: String = ""
+  @Field val token: String = ""
+  @Field val salt: String = ""
+  @Field val apiKey: String? = null
+  @Field val password: String? = null
+  @Field val name: String? = null
+}
+
+/**
+ * Writes to the Wearable Data Layer. A DataItem, not a message: it is kept
+ * by the system and delivered when the watch next connects, so a change made
+ * with the watch off is still there when it wakes. The paths and keys are the
+ * contract with the watch app (`SyncProtocol.kt` there): change both together.
+ *
+ * The watch only sees these if its app has the same applicationId as this one
+ * and is signed with the same key.
+ */
+class WearSyncModule : Module() {
+  private val context: Context
+    get() = requireNotNull(appContext.reactContext)
+
+  override fun definition() = ModuleDefinition {
+    Name("WearSync")
+
+    Function("pushTheme") { theme: ThemeRecord ->
+      val request = PutDataMapRequest.create(PATH_THEME).apply {
+        dataMap.putString("accent", theme.accent)
+        dataMap.putString("borderStyle", theme.borderStyle)
+        dataMap.putFloat("textScale", theme.textScale.toFloat())
+        // Same values twice are not a change to the Data Layer: the stamp
+        // makes every push one, so a watch that missed it hears it again.
+        dataMap.putLong("at", System.currentTimeMillis())
+      }.asPutDataRequest().setUrgent()
+      Wearable.getDataClient(context).putDataItem(request)
+      Unit
+    }
+
+    Function("pushServer") { server: ServerRecord ->
+      val request = PutDataMapRequest.create(PATH_SERVER).apply {
+        dataMap.putString("serverUrl", server.serverUrl)
+        dataMap.putStringArrayList("urls", ArrayList(server.urls))
+        dataMap.putString("username", server.username)
+        dataMap.putString("token", server.token)
+        dataMap.putString("salt", server.salt)
+        server.apiKey?.let { dataMap.putString("apiKey", it) }
+        server.password?.let { dataMap.putString("password", it) }
+        server.name?.let { dataMap.putString("name", it) }
+        dataMap.putLong("at", System.currentTimeMillis())
+      }.asPutDataRequest().setUrgent()
+      Wearable.getDataClient(context).putDataItem(request)
+      Unit
+    }
+
+    /** Signed out, or an offline/local profile: the watch forgets the server. */
+    Function("clearServer") {
+      val uri = Uri.Builder().scheme("wear").path(PATH_SERVER).build()
+      Wearable.getDataClient(context).deleteDataItems(uri)
+      Unit
+    }
+  }
+
+  companion object {
+    const val PATH_THEME = "/resonus/theme"
+    const val PATH_SERVER = "/resonus/server"
+  }
+}

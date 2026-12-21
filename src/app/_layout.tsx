@@ -40,6 +40,7 @@ import { installAppFont, setAppFont } from '@/lib/appFont';
 import { initAppLocale } from '@/lib/appLocale';
 import { startDiscordPresence } from '@/lib/discordPresence';
 import { initHomeWidget } from '@/lib/homeWidget';
+import { initWearSync } from '@/lib/wearSync';
 import { loadCustomFont } from '@/lib/customFont';
 import { removeLegacyRadioCovers } from '@/lib/legacyRadioCovers';
 import { systemAccentAvailable } from '@/lib/materialYou';
@@ -245,6 +246,8 @@ export default function RootLayout() {
     initRemoteIntegration();
     // The widget, the Quick Settings tile and the launcher shortcuts.
     initHomeWidget();
+    // The Wear OS companion: theme and server, handed over as they change.
+    initWearSync();
     // The language in Android's per-app language setting, both ways.
     initAppLocale();
   }, []);

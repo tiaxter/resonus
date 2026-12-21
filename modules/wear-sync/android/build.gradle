@@ -1,0 +1,21 @@
+// Same shape as the other local modules: see modules/audio-eq/android/build.gradle.
+plugins {
+  id 'com.android.library'
+  id 'expo-module-gradle-plugin'
+}
+
+group = 'expo.modules.wearsync'
+version = '0.0.1'
+
+android {
+  namespace "expo.modules.wearsync"
+  defaultConfig {
+    versionCode 1
+    versionName "0.0.1"
+  }
+}
+
+dependencies {
+  // The Wearable Data Layer: DataClient, shared with the watch app.
+  implementation "com.google.android.gms:play-services-wearable:19.0.0"
+}

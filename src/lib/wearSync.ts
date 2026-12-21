@@ -1,0 +1,111 @@
+/**
+ * The Wear OS companion (native module `WearSync`): the watch app takes its
+ * look and its server from here, so it never has to be set up on the wrist.
+ *
+ * Two things are handed over, each whenever it changes:
+ *
+ *  - the theme, as the dark appearance paints it: the accent (the wallpaper's
+ *    when `systemAccent` is on), the corner ladder and the text size. The
+ *    watch is always on true black, so the background tint and the light
+ *    accent stay here.
+ *  - the active server profile, with the token and salt the app already
+ *    keeps. The password only goes along for the profiles that cannot work
+ *    without it (cleartext auth).
+ *
+ * On iOS, or on a build without the module, all of it does nothing.
+ */
+import { requireOptionalNativeModule } from 'expo-modules-core';
+
+import { getSystemAccent } from '@/lib/materialYou';
+import { useAuthStore } from '@/store/auth';
+import { TEXT_SCALE, useSettings } from '@/store/settings';
+
+interface WearTheme {
+  accent: string;
+  borderStyle: string;
+  textScale: number;
+}
+
+interface WearServer {
+  serverUrl: string;
+  urls: string[];
+  username: string;
+  token: string;
+  salt: string;
+  apiKey?: string;
+  password?: string;
+  name?: string;
+}
+
+const native = requireOptionalNativeModule<{
+  pushTheme: (theme: WearTheme) => void;
+  pushServer: (server: WearServer) => void;
+  clearServer: () => void;
+}>('WearSync');
+
+function currentTheme(): WearTheme {
+  const s = useSettings.getState();
+  const system = s.systemAccent ? getSystemAccent() : null;
+  return {
+    accent: system?.dark ?? s.accentColor,
+    borderStyle: s.borderStyle,
+    textScale: TEXT_SCALE[s.textSize] ?? 1,
+  };
+}
+
+function currentServer(): WearServer | null {
+  const { auth, offline } = useAuthStore.getState();
+  if (!auth || offline) return null;
+  return {
+    serverUrl: auth.serverUrl,
+    urls: auth.urls ?? [auth.serverUrl],
+    username: auth.username,
+    token: auth.token,
+    salt: auth.salt,
+    apiKey: auth.apiKey || undefined,
+    password: auth.password,
+  };
+}
+
+/** A stable string for "did anything the watch cares about change". */
+const keyOf = (value: unknown) => JSON.stringify(value);
+
+let started = false;
+
+/** Once, at startup: pushes both now and again on every change. */
+export function initWearSync(): void {
+  if (!native || started) return;
+  started = true;
+
+  let lastTheme = '';
+  const syncTheme = () => {
+    const theme = currentTheme();
+    const key = keyOf(theme);
+    if (key === lastTheme) return;
+    lastTheme = key;
+    try {
+      native.pushTheme(theme);
+    } catch {
+      // No Play services, no watch: nothing to tell.
+    }
+  };
+
+  let lastServer = '';
+  const syncServer = () => {
+    const server = currentServer();
+    const key = keyOf(server);
+    if (key === lastServer) return;
+    lastServer = key;
+    try {
+      if (server) native.pushServer(server);
+      else native.clearServer();
+    } catch {
+      // As above.
+    }
+  };
+
+  syncTheme();
+  syncServer();
+  useSettings.subscribe(syncTheme);
+  useAuthStore.subscribe(syncServer);
+}

@@ -1,0 +1,7 @@
+{
+  "name": "wear-sync",
+  "version": "0.0.1",
+  "description": "Hands the theme and the active server to the Resonus Wear OS companion (local Expo module)",
+  "main": "index.ts",
+  "private": true
+}
