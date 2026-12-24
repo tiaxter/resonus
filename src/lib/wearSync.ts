@@ -54,8 +54,11 @@ function currentTheme(): WearTheme {
 }
 
 function currentServer(): WearServer | null {
-  const { auth, offline } = useAuthStore.getState();
-  if (!auth || offline) return null;
+  // Offline mode keeps the account, and so must the watch: taken away, it would
+  // go back to its setup screen just when it is out and about with the phone,
+  // unable even to control it. Only the local profile has no server at all.
+  const { auth } = useAuthStore.getState();
+  if (!auth) return null;
   return {
     serverUrl: auth.serverUrl,
     urls: auth.urls ?? [auth.serverUrl],

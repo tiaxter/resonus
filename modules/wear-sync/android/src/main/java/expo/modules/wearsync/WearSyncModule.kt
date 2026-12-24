@@ -1,6 +1,8 @@
 package expo.modules.wearsync
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.media.AudioManager
 import android.net.Uri
 import com.google.android.gms.wearable.PutDataMapRequest
@@ -9,6 +11,8 @@ import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import expo.modules.kotlin.records.Field
 import expo.modules.kotlin.records.Record
+import java.io.ByteArrayOutputStream
+import java.net.URL
 import kotlin.math.roundToInt
 
 /**
@@ -98,7 +102,7 @@ class WearSyncModule : Module() {
       Unit
     }
 
-    /** Signed out, or an offline/local profile: the watch forgets the server. */
+    /** Signed out, or a local profile: the watch forgets the server. */
     Function("clearServer") {
       val uri = Uri.Builder().scheme("wear").path(PATH_SERVER).build()
       Wearable.getDataClient(context).deleteDataItems(uri)
@@ -112,6 +116,16 @@ class WearSyncModule : Module() {
      */
     Function("sendNow") { nodeId: String, json: String ->
       Wearable.getMessageClient(context).sendMessage(nodeId, PATH_NOW, json.toByteArray())
+      Unit
+    }
+
+    /**
+     * The cover itself, small enough for a message: the key it goes under, a
+     * line feed, and a JPEG. In the background, so it can read and download.
+     */
+    AsyncFunction("sendCover") { nodeId: String, key: String, uri: String ->
+      val payload = "$key\n".toByteArray() + coverJpeg(uri)
+      Wearable.getMessageClient(context).sendMessage(nodeId, PATH_COVER, payload)
       Unit
     }
 
@@ -133,6 +147,39 @@ class WearSyncModule : Module() {
     }
   }
 
+  /** The picture at `uri`, cut to the size of a watch's screen. */
+  private fun coverJpeg(uri: String): ByteArray {
+    val bytes = if (uri.startsWith("http")) {
+      URL(uri).openConnection().run {
+        connectTimeout = COVER_TIMEOUT_MS
+        readTimeout = COVER_TIMEOUT_MS
+        getInputStream().use { it.readBytes() }
+      }
+    } else {
+      requireNotNull(context.contentResolver.openInputStream(Uri.parse(uri))).use { it.readBytes() }
+    }
+    val size = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, size)
+    // Big originals are read at a fraction: whole, they can take all the memory.
+    val options = BitmapFactory.Options().apply {
+      inSampleSize = maxOf(1, minOf(size.outWidth, size.outHeight) / COVER_PX)
+    }
+    val full = requireNotNull(BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options))
+    val scale = minOf(1f, COVER_PX.toFloat() / minOf(full.width, full.height))
+    val small = Bitmap.createScaledBitmap(
+      full,
+      (full.width * scale).roundToInt().coerceAtLeast(1),
+      (full.height * scale).roundToInt().coerceAtLeast(1),
+      true,
+    )
+    var quality = 85
+    while (true) {
+      val jpeg = ByteArrayOutputStream().also { small.compress(Bitmap.CompressFormat.JPEG, quality, it) }
+      if (jpeg.size() <= COVER_MAX_BYTES || quality <= 25) return jpeg.toByteArray()
+      quality -= 20
+    }
+  }
+
   fun emitCommand(nodeId: String, json: String) {
     sendEvent("command", mapOf("nodeId" to nodeId, "json" to json))
   }
@@ -144,6 +191,14 @@ class WearSyncModule : Module() {
     const val PATH_COMMAND = "/resonus/command"
     /** Phone to watch: what is playing. */
     const val PATH_NOW = "/resonus/now"
+    /** Phone to watch: the cover of what is playing. */
+    const val PATH_COVER = "/resonus/cover"
+
+    /** A watch's screen, across. */
+    private const val COVER_PX = 400
+    /** A message takes 100 KB, key included. */
+    private const val COVER_MAX_BYTES = 90_000
+    private const val COVER_TIMEOUT_MS = 10_000
 
     /** Set while JS is loaded, which is when a command can be carried out. */
     @Volatile var instance: WearSyncModule? = null

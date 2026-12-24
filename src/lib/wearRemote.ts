@@ -52,6 +52,8 @@ interface Extra {
 
 const native = requireOptionalNativeModule<{
   sendNow?: (nodeId: string, json: string) => void;
+  /** Shrinks the picture at `uri` (a file or an address) and sends it. */
+  sendCover?: (nodeId: string, key: string, uri: string) => Promise<void>;
   /** The phone's media volume, 0 to 1. */
   getVolume?: () => number;
   setVolume?: (level: number) => void;
@@ -71,24 +73,44 @@ const QUEUE_ITEMS = 50;
 /** The watch that is looking, and until when it is taken to be. */
 let watch: { nodeId: string; until: number } | null = null;
 let lastKey = '';
+/** The cover the watch was last sent, so each goes over once. */
+let sentCover = '';
 let sent = { positionMs: 0, at: 0, playing: false };
 
 /** Music playing somewhere else has a volume of its own, not the phone's. */
 const castsAway = () => isUpnpConnected() || isJukeboxActive();
 
+/** The cover's id: what the watch keeps the picture under. */
+const coverKey = (song: Song) => song.coverArt ?? (song.url ? undefined : song.albumId);
+
 /**
- * The cover where the watch can get it. For a downloaded song the app uses the
- * file on its own disk, which is no address for anybody else: the watch gets
- * the server's instead, and shows it if it can reach the server.
+ * Where the watch can fetch the cover by itself, if the picture does not get
+ * there. A downloaded song's is a file on this phone, which is no address for
+ * anybody else: it gets the server's instead.
  */
 function watchArtwork(song: Song): string | undefined {
   const own = artworkUrlFor(song);
   if (own?.startsWith('http')) return own;
   const { auth } = useAuthStore.getState();
-  const id = song.coverArt ?? (song.url ? undefined : song.albumId);
+  const id = coverKey(song);
   if (!auth || !id) return undefined;
   const url = serverCoverArtUrl(auth, id, data.COVER.card);
   return url?.startsWith('http') ? url : undefined;
+}
+
+/**
+ * The picture itself, from the phone: the watch shows it with no server in
+ * reach. Not finding it is no failure, there is still the address.
+ */
+function sendCover(nodeId: string, song: Song | undefined): void {
+  const key = song && coverKey(song);
+  const uri = song && (artworkUrlFor(song) ?? watchArtwork(song));
+  if (!key || !uri || key === sentCover) return;
+  sentCover = key;
+  native?.sendCover?.(nodeId, key, uri).catch(() => {
+    // Asked again with the next word to the watch, unless the song is another.
+    if (sentCover === key) sentCover = '';
+  });
 }
 
 function push(force: boolean, extra?: Extra): void {
@@ -115,6 +137,7 @@ function push(force: boolean, extra?: Extra): void {
     title: live?.title ?? song?.title ?? '',
     artist: live?.artist ?? song?.artist ?? '',
     artworkUrl: song ? watchArtwork(song) : undefined,
+    coverKey: song ? coverKey(song) : undefined,
     playing: st.isPlaying,
     buffering: st.isBuffering,
     durationMs: Math.round((st.durationSec || song?.duration || 0) * 1000),
@@ -127,6 +150,7 @@ function push(force: boolean, extra?: Extra): void {
   try {
     native.sendNow(watch.nodeId, JSON.stringify({ ...track, ...extra, positionMs }));
     lastKey = key;
+    sendCover(watch.nodeId, song);
     sent = { positionMs, at: Date.now(), playing: track.playing && !track.buffering };
   } catch {
     // The watch went out of reach: its next hello gets the state again.
@@ -267,6 +291,7 @@ export function initWearRemote(): void {
       return;
     }
     // A watch that has just started looking draws the heart: have it known.
+    if (watch?.nodeId !== nodeId) sentCover = '';
     if (!watch && !queryClient.getQueryData(['starred'])) fetchStarred().catch(() => {});
     watch = { nodeId, until: Date.now() + LOOKING_MS };
     run(command)?.catch(() => push(true, { failed: command.action }));
