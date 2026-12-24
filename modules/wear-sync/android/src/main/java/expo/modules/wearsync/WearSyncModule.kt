@@ -1,6 +1,9 @@
 package expo.modules.wearsync
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.AudioManager
 import android.net.Uri
 import com.google.android.gms.wearable.PutDataMapRequest
 import com.google.android.gms.wearable.Wearable
@@ -8,6 +11,10 @@ import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import expo.modules.kotlin.records.Field
 import expo.modules.kotlin.records.Record
+import java.io.ByteArrayOutputStream
+import java.net.URL
+import java.util.zip.GZIPOutputStream
+import kotlin.math.roundToInt
 
 /**
  * What the watch needs to look like the phone. Only the dark appearance:
@@ -51,6 +58,9 @@ class WearSyncModule : Module() {
   private val context: Context
     get() = requireNotNull(appContext.reactContext)
 
+  private val audio: AudioManager
+    get() = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+
   override fun definition() = ModuleDefinition {
     Name("WearSync")
 
@@ -93,7 +103,7 @@ class WearSyncModule : Module() {
       Unit
     }
 
-    /** Signed out, or an offline/local profile: the watch forgets the server. */
+    /** Signed out, or a local profile: the watch forgets the server. */
     Function("clearServer") {
       val uri = Uri.Builder().scheme("wear").path(PATH_SERVER).build()
       Wearable.getDataClient(context).deleteDataItems(uri)
@@ -109,6 +119,101 @@ class WearSyncModule : Module() {
       Wearable.getMessageClient(context).sendMessage(nodeId, PATH_NOW, json.toByteArray())
       Unit
     }
+
+    /**
+     * The cover itself, small enough for a message: the key it goes under, a
+     * line feed, and a JPEG. In the background, so it can read and download.
+     */
+    AsyncFunction("sendCover") { nodeId: String, key: String, uri: String ->
+      val payload = "$key\n".toByteArray() + coverJpeg(uri, COVER_PX)
+      Wearable.getMessageClient(context).sendMessage(nodeId, PATH_COVER, payload)
+      Unit
+    }
+
+    /** What the watch asked of the library, as JSON. */
+    AsyncFunction("sendAnswer") { nodeId: String, ask: Int, json: String ->
+      sendParts(nodeId, ask, json.toByteArray())
+    }
+
+    /**
+     * A cover the watch asked for. With none to give, or one that cannot be
+     * read, the answer has no parts, so the watch does not wait for it.
+     */
+    AsyncFunction("sendCoverAnswer") { nodeId: String, ask: Int, uri: String?, px: Int ->
+      val jpeg = uri?.let { runCatching { coverJpeg(it, px) }.getOrNull() }
+      sendParts(nodeId, ask, jpeg)
+    }
+
+    /** The phone's media volume, 0 to 1: what the watch's crown turns. */
+    Function("getVolume") {
+      audio.getStreamVolume(AudioManager.STREAM_MUSIC).toDouble() /
+        audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+    }
+
+    Function("setVolume") { level: Double ->
+      val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+      val index = (level * max).roundToInt().coerceIn(0, max)
+      try {
+        audio.setStreamVolume(AudioManager.STREAM_MUSIC, index, 0)
+      } catch (_: SecurityException) {
+        // Do not disturb can forbid it: the watch is told the volume it stays at.
+      }
+      Unit
+    }
+  }
+
+  /**
+   * An answer can be longer than a message: it goes gzipped, in as many parts
+   * as it takes, each headed by a line `ask:part:parts`.
+   */
+  private fun sendParts(nodeId: String, ask: Int, answer: ByteArray?) {
+    val messages = Wearable.getMessageClient(context)
+    if (answer == null) {
+      messages.sendMessage(nodeId, PATH_ANSWER, "$ask:0:0\n".toByteArray())
+      return
+    }
+    val zipped = ByteArrayOutputStream().also { out ->
+      GZIPOutputStream(out).use { it.write(answer) }
+    }.toByteArray()
+    val parts = (zipped.size + PART_BYTES - 1) / PART_BYTES
+    for (part in 0 until parts) {
+      val from = part * PART_BYTES
+      val chunk = zipped.copyOfRange(from, minOf(from + PART_BYTES, zipped.size))
+      messages.sendMessage(nodeId, PATH_ANSWER, "$ask:$part:$parts\n".toByteArray() + chunk)
+    }
+  }
+
+  /** The picture at `uri`, `px` across at most. */
+  private fun coverJpeg(uri: String, px: Int): ByteArray {
+    val bytes = if (uri.startsWith("http")) {
+      URL(uri).openConnection().run {
+        connectTimeout = COVER_TIMEOUT_MS
+        readTimeout = COVER_TIMEOUT_MS
+        getInputStream().use { it.readBytes() }
+      }
+    } else {
+      requireNotNull(context.contentResolver.openInputStream(Uri.parse(uri))).use { it.readBytes() }
+    }
+    val size = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, size)
+    // Big originals are read at a fraction: whole, they can take all the memory.
+    val options = BitmapFactory.Options().apply {
+      inSampleSize = maxOf(1, minOf(size.outWidth, size.outHeight) / px.coerceAtLeast(1))
+    }
+    val full = requireNotNull(BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options))
+    val scale = minOf(1f, px.toFloat() / minOf(full.width, full.height))
+    val small = Bitmap.createScaledBitmap(
+      full,
+      (full.width * scale).roundToInt().coerceAtLeast(1),
+      (full.height * scale).roundToInt().coerceAtLeast(1),
+      true,
+    )
+    var quality = 85
+    while (true) {
+      val jpeg = ByteArrayOutputStream().also { small.compress(Bitmap.CompressFormat.JPEG, quality, it) }
+      if (jpeg.size() <= COVER_MAX_BYTES || quality <= 25) return jpeg.toByteArray()
+      quality -= 20
+    }
   }
 
   fun emitCommand(nodeId: String, json: String) {
@@ -122,6 +227,18 @@ class WearSyncModule : Module() {
     const val PATH_COMMAND = "/resonus/command"
     /** Phone to watch: what is playing. */
     const val PATH_NOW = "/resonus/now"
+    /** Phone to watch: the cover of what is playing. */
+    const val PATH_COVER = "/resonus/cover"
+
+    /** Phone to watch: the answer to an `ask` command, in parts. */
+    const val PATH_ANSWER = "/resonus/answer"
+    private const val PART_BYTES = 80_000
+
+    /** A watch's screen, across. */
+    private const val COVER_PX = 400
+    /** A message takes 100 KB, key included. */
+    private const val COVER_MAX_BYTES = 90_000
+    private const val COVER_TIMEOUT_MS = 10_000
 
     /** Set while JS is loaded, which is when a command can be carried out. */
     @Volatile var instance: WearSyncModule? = null
