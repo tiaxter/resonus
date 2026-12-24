@@ -17,6 +17,7 @@ import * as data from '@/api/data';
 import type { Song } from '@/api/subsonic';
 import { tg } from '@/i18n';
 import { queryClient } from '@/lib/query';
+import { answerWear, wearCoverUri, type WearParams } from '@/lib/wearLibrary';
 import { favoriteState, onFavoritesChange, toggleFavorite } from '@/lib/remoteFavorite';
 import { useAuthStore } from '@/store/auth';
 import { isJukeboxActive } from '@/store/jukebox';
@@ -31,7 +32,9 @@ interface Start {
 }
 
 type WearCommand =
-  | { action: 'hello' | 'bye' | 'toggle' | 'next' | 'previous' | 'stop' }
+  /** `cover`: the key of the one the watch holds. */
+  | { action: 'hello'; cover?: string }
+  | { action: 'bye' | 'toggle' | 'next' | 'previous' | 'stop' }
   | { action: 'favorite' | 'shuffle' | 'repeat' | 'radio' | 'queue' }
   | ({ action: 'playAlbum'; albumId: string } & Start)
   | ({ action: 'playPlaylist'; playlistId: string } & Start)
@@ -41,7 +44,9 @@ type WearCommand =
   | { action: 'volume'; level: number }
   /** Minutes from now, 0 to call it off. */
   | { action: 'sleep'; minutes: number }
-  | { action: 'sleepAtSongEnd' };
+  | { action: 'sleepAtSongEnd' }
+  /** A look into the library, see `wearLibrary`. */
+  | { action: 'ask'; ask: number; endpoint: string; params?: WearParams };
 
 /** What goes along with the state, once, when it was asked for. */
 interface Extra {
@@ -54,6 +59,9 @@ const native = requireOptionalNativeModule<{
   sendNow?: (nodeId: string, json: string) => void;
   /** Shrinks the picture at `uri` (a file or an address) and sends it. */
   sendCover?: (nodeId: string, key: string, uri: string) => Promise<void>;
+  /** The answers to `ask`, by its number. A null cover says there is none. */
+  sendAnswer?: (nodeId: string, ask: number, json: string) => Promise<void>;
+  sendCoverAnswer?: (nodeId: string, ask: number, uri: string | null, px: number) => Promise<void>;
   /** The phone's media volume, 0 to 1. */
   getVolume?: () => number;
   setVolume?: (level: number) => void;
@@ -102,15 +110,31 @@ function watchArtwork(song: Song): string | undefined {
  * The picture itself, from the phone: the watch shows it with no server in
  * reach. Not finding it is no failure, there is still the address.
  */
-function sendCover(nodeId: string, song: Song | undefined): void {
+async function sendCover(nodeId: string, song: Song | undefined): Promise<void> {
   const key = song && coverKey(song);
-  const uri = song && (artworkUrlFor(song) ?? watchArtwork(song));
-  if (!key || !uri || key === sentCover) return;
+  if (!key || key === sentCover || !native?.sendCover) return;
   sentCover = key;
-  native?.sendCover?.(nodeId, key, uri).catch(() => {
-    // Asked again with the next word to the watch, unless the song is another.
+  try {
+    const own = await wearCoverUri(key);
+    // Offline, the album's may be here when the song's own is not.
+    const uri = own ?? (song.albumId ? await wearCoverUri(song.albumId) : null);
+    if (uri) await native.sendCover(nodeId, key, uri);
+  } catch {
+    // Tried again with the next word to the watch, unless the song is another.
     if (sentCover === key) sentCover = '';
-  });
+  }
+}
+
+/** Covers in the watch's lists are small; anything else asked for is not. */
+const LIST_COVER_PX = 160;
+
+async function answer(nodeId: string, ask: number, endpoint: string, params: WearParams): Promise<void> {
+  if (endpoint !== 'getCoverArt') {
+    await native?.sendAnswer?.(nodeId, ask, await answerWear(endpoint, params));
+    return;
+  }
+  const uri = params.id ? await wearCoverUri(params.id) : null;
+  await native?.sendCoverAnswer?.(nodeId, ask, uri, Number(params.size) || LIST_COVER_PX);
 }
 
 function push(force: boolean, extra?: Extra): void {
@@ -150,7 +174,7 @@ function push(force: boolean, extra?: Extra): void {
   try {
     native.sendNow(watch.nodeId, JSON.stringify({ ...track, ...extra, positionMs }));
     lastKey = key;
-    sendCover(watch.nodeId, song);
+    void sendCover(watch.nodeId, song);
     sent = { positionMs, at: Date.now(), playing: track.playing && !track.buffering };
   } catch {
     // The watch went out of reach: its next hello gets the state again.
@@ -290,8 +314,14 @@ export function initWearRemote(): void {
       if (watch?.nodeId === nodeId) watch = null;
       return;
     }
+    if (command.action === 'ask') {
+      // A watch out of reach gets no answer, and asks again when it is back.
+      answer(nodeId, command.ask, command.endpoint, command.params ?? {}).catch(() => {});
+      return;
+    }
     // A watch that has just started looking draws the heart: have it known.
-    if (watch?.nodeId !== nodeId) sentCover = '';
+    // What it holds is its word, not ours: a picture can get lost on the way.
+    if (command.action === 'hello' && command.cover !== sentCover) sentCover = '';
     if (!watch && !queryClient.getQueryData(['starred'])) fetchStarred().catch(() => {});
     watch = { nodeId, until: Date.now() + LOOKING_MS };
     run(command)?.catch(() => push(true, { failed: command.action }));

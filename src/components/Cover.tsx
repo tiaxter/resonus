@@ -100,7 +100,7 @@ const MISS_TTL = 60_000;
 const MEMO_CAP = 4096;
 const memo = new Map<string, { path?: string; at: number }>();
 
-async function cachedPath(url: string): Promise<string | undefined> {
+export async function cachedPath(url: string): Promise<string | undefined> {
   const seen = memo.get(url);
   if (seen && (seen.path || Date.now() - seen.at < MISS_TTL)) return seen.path;
   const sized = (n: number) => url.replace(/([?&](?:size|fillWidth|fillHeight)=)\d+/g, `$1${n}`);
