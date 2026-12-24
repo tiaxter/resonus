@@ -54,6 +54,16 @@ class WearSyncModule : Module() {
   override fun definition() = ModuleDefinition {
     Name("WearSync")
 
+    Events("command")
+
+    OnCreate {
+      instance = this@WearSyncModule
+    }
+
+    OnDestroy {
+      if (instance === this@WearSyncModule) instance = null
+    }
+
     Function("pushTheme") { theme: ThemeRecord ->
       val request = PutDataMapRequest.create(PATH_THEME).apply {
         dataMap.putString("accent", theme.accent)
@@ -89,10 +99,32 @@ class WearSyncModule : Module() {
       Wearable.getDataClient(context).deleteDataItems(uri)
       Unit
     }
+
+    /**
+     * What is playing, for the watch that asked (`nodeId` from its command). A
+     * message and not a DataItem: it only means something right now, and a
+     * watch that is not looking should not be woken for it.
+     */
+    Function("sendNow") { nodeId: String, json: String ->
+      Wearable.getMessageClient(context).sendMessage(nodeId, PATH_NOW, json.toByteArray())
+      Unit
+    }
+  }
+
+  fun emitCommand(nodeId: String, json: String) {
+    sendEvent("command", mapOf("nodeId" to nodeId, "json" to json))
   }
 
   companion object {
     const val PATH_THEME = "/resonus/theme"
     const val PATH_SERVER = "/resonus/server"
+    /** Watch to phone: a press on the remote control, or "still looking". */
+    const val PATH_COMMAND = "/resonus/command"
+    /** Phone to watch: what is playing. */
+    const val PATH_NOW = "/resonus/now"
+
+    /** Set while JS is loaded, which is when a command can be carried out. */
+    @Volatile var instance: WearSyncModule? = null
+      private set
   }
 }

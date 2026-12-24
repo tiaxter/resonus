@@ -9,6 +9,10 @@ Releases before 0.2.1 are only listed on the
 
 ## [Unreleased]
 
+### Added
+
+- The Wear OS companion can control what plays on the phone: play, pause, skip, stop and start an album.
+
 ## [0.8.13] - 2026-12-22
 
 ### Added
