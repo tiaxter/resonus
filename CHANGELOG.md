@@ -12,6 +12,7 @@ Releases before 0.2.1 are only listed on the
 ### Added
 
 - The Wear OS companion can control what plays on the phone: play, pause, skip, stop and start an album.
+- From the Wear OS companion: favourite, shuffle, repeat, volume, the queue, the sleep timer and a mix of the current song, and starting playlists, favourites and single songs.
 
 ## [0.8.13] - 2026-12-22
 

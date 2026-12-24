@@ -1,6 +1,7 @@
 package expo.modules.wearsync
 
 import android.content.Context
+import android.media.AudioManager
 import android.net.Uri
 import com.google.android.gms.wearable.PutDataMapRequest
 import com.google.android.gms.wearable.Wearable
@@ -8,6 +9,7 @@ import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 import expo.modules.kotlin.records.Field
 import expo.modules.kotlin.records.Record
+import kotlin.math.roundToInt
 
 /**
  * What the watch needs to look like the phone. Only the dark appearance:
@@ -50,6 +52,9 @@ class ServerRecord : Record {
 class WearSyncModule : Module() {
   private val context: Context
     get() = requireNotNull(appContext.reactContext)
+
+  private val audio: AudioManager
+    get() = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
   override fun definition() = ModuleDefinition {
     Name("WearSync")
@@ -107,6 +112,23 @@ class WearSyncModule : Module() {
      */
     Function("sendNow") { nodeId: String, json: String ->
       Wearable.getMessageClient(context).sendMessage(nodeId, PATH_NOW, json.toByteArray())
+      Unit
+    }
+
+    /** The phone's media volume, 0 to 1: what the watch's crown turns. */
+    Function("getVolume") {
+      audio.getStreamVolume(AudioManager.STREAM_MUSIC).toDouble() /
+        audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+    }
+
+    Function("setVolume") { level: Double ->
+      val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+      val index = (level * max).roundToInt().coerceIn(0, max)
+      try {
+        audio.setStreamVolume(AudioManager.STREAM_MUSIC, index, 0)
+      } catch (_: SecurityException) {
+        // Do not disturb can forbid it: the watch is told the volume it stays at.
+      }
       Unit
     }
   }
