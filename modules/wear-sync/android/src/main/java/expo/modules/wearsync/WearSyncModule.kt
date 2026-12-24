@@ -28,6 +28,8 @@ class ThemeRecord : Record {
   @Field val borderStyle: String = "round"
   /** Settings › Appearance › Text size, as a factor (0.9 … 1.3). */
   @Field val textScale: Double = 1.0
+  /** The app's language, as a tag such as `pt-BR`. */
+  @Field val language: String? = null
 }
 
 /**
@@ -84,6 +86,7 @@ class WearSyncModule : Module() {
         dataMap.putString("accent", theme.accent)
         dataMap.putString("borderStyle", theme.borderStyle)
         dataMap.putFloat("textScale", theme.textScale.toFloat())
+        theme.language?.let { dataMap.putString("language", it) }
         // Same values twice are not a change to the Data Layer: the stamp
         // makes every push one, so a watch that missed it hears it again.
         dataMap.putLong("at", System.currentTimeMillis())
