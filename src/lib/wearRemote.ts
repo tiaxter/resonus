@@ -12,11 +12,13 @@
  */
 import { requireOptionalNativeModule } from 'expo-modules-core';
 
+import { coverArtUrl as serverCoverArtUrl } from '@/api/backend';
 import * as data from '@/api/data';
 import type { Song } from '@/api/subsonic';
 import { tg } from '@/i18n';
 import { queryClient } from '@/lib/query';
 import { favoriteState, onFavoritesChange, toggleFavorite } from '@/lib/remoteFavorite';
+import { useAuthStore } from '@/store/auth';
 import { isJukeboxActive } from '@/store/jukebox';
 import { artworkUrlFor, SOURCE_FAVORITES, usePlayerStore } from '@/store/player';
 import { isUpnpConnected } from '@/store/upnp';
@@ -74,6 +76,21 @@ let sent = { positionMs: 0, at: 0, playing: false };
 /** Music playing somewhere else has a volume of its own, not the phone's. */
 const castsAway = () => isUpnpConnected() || isJukeboxActive();
 
+/**
+ * The cover where the watch can get it. For a downloaded song the app uses the
+ * file on its own disk, which is no address for anybody else: the watch gets
+ * the server's instead, and shows it if it can reach the server.
+ */
+function watchArtwork(song: Song): string | undefined {
+  const own = artworkUrlFor(song);
+  if (own?.startsWith('http')) return own;
+  const { auth } = useAuthStore.getState();
+  const id = song.coverArt ?? (song.url ? undefined : song.albumId);
+  if (!auth || !id) return undefined;
+  const url = serverCoverArtUrl(auth, id, data.COVER.card);
+  return url?.startsWith('http') ? url : undefined;
+}
+
 function push(force: boolean, extra?: Extra): void {
   if (!native?.sendNow || !watch) return;
   if (Date.now() > watch.until) {
@@ -84,7 +101,6 @@ function push(force: boolean, extra?: Extra): void {
   const song = st.queue[st.index];
   // A station says what is on, like the notification does.
   const live = song?.url ? st.streamInfo : null;
-  const artwork = song ? artworkUrlFor(song) : undefined;
   const track = {
     active: !!song,
     songId: song?.url ? undefined : song?.id,
@@ -98,8 +114,7 @@ function push(force: boolean, extra?: Extra): void {
     sleepAtSongEnd: st.sleepAtSongEnd || st.sleepSongsLeft > 0,
     title: live?.title ?? song?.title ?? '',
     artist: live?.artist ?? song?.artist ?? '',
-    // A cover on the phone's own disk is no address for the watch.
-    artworkUrl: artwork?.startsWith('http') ? artwork : undefined,
+    artworkUrl: song ? watchArtwork(song) : undefined,
     playing: st.isPlaying,
     buffering: st.isBuffering,
     durationMs: Math.round((st.durationSec || song?.duration || 0) * 1000),
