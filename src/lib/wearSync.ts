@@ -10,7 +10,8 @@
  *    accent stay here.
  *  - the active server profile, with the token and salt the app already
  *    keeps. The password only goes along for the profiles that cannot work
- *    without it (cleartext auth).
+ *    without it (cleartext auth). A Jellyfin one has its session token, user
+ *    and device instead: the watch signs in as this phone does.
  *
  * On iOS, or on a build without the module, all of it does nothing.
  */
@@ -28,6 +29,7 @@ interface WearTheme {
 
 interface WearServer {
   serverUrl: string;
+  /** The ones the watch may switch between by itself, the active one included. */
   urls: string[];
   username: string;
   token: string;
@@ -35,6 +37,11 @@ interface WearServer {
   apiKey?: string;
   password?: string;
   name?: string;
+  /** jellyfin | navidrome | opensubsonic | ampache */
+  serverType?: string;
+  jfToken?: string;
+  jfUserId?: string;
+  jfDeviceId?: string;
 }
 
 const native = requireOptionalNativeModule<{
@@ -61,12 +68,17 @@ function currentServer(): WearServer | null {
   if (!auth) return null;
   return {
     serverUrl: auth.serverUrl,
-    urls: auth.urls ?? [auth.serverUrl],
+    // With automatic switching off, the address is the user's choice there too.
+    urls: (auth.autoUrl && auth.urls) || [auth.serverUrl],
     username: auth.username,
     token: auth.token,
     salt: auth.salt,
     apiKey: auth.apiKey || undefined,
     password: auth.password,
+    serverType: auth.serverType,
+    jfToken: auth.jfToken,
+    jfUserId: auth.jfUserId,
+    jfDeviceId: auth.jfDeviceId,
   };
 }
 
