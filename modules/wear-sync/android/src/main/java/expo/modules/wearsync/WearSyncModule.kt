@@ -43,6 +43,11 @@ class ServerRecord : Record {
   @Field val apiKey: String? = null
   @Field val password: String? = null
   @Field val name: String? = null
+  @Field val serverType: String? = null
+  /** Jellyfin only, where token and salt are empty. */
+  @Field val jfToken: String? = null
+  @Field val jfUserId: String? = null
+  @Field val jfDeviceId: String? = null
 }
 
 /**
@@ -97,6 +102,10 @@ class WearSyncModule : Module() {
         server.apiKey?.let { dataMap.putString("apiKey", it) }
         server.password?.let { dataMap.putString("password", it) }
         server.name?.let { dataMap.putString("name", it) }
+        server.serverType?.let { dataMap.putString("serverType", it) }
+        server.jfToken?.let { dataMap.putString("jfToken", it) }
+        server.jfUserId?.let { dataMap.putString("jfUserId", it) }
+        server.jfDeviceId?.let { dataMap.putString("jfDeviceId", it) }
         dataMap.putLong("at", System.currentTimeMillis())
       }.asPutDataRequest().setUrgent()
       Wearable.getDataClient(context).putDataItem(request)

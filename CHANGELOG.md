@@ -14,6 +14,7 @@ Releases before 0.2.1 are only listed on the
 - The Wear OS companion can control what plays on the phone: play, pause, skip, stop and start an album.
 - From the Wear OS companion: favourite, shuffle, repeat, volume, the queue, the sleep timer and a mix of the current song, and starting playlists, favourites and single songs.
 - The Wear OS companion can browse the library and show covers through the phone, with no connection to the server of its own. With the phone offline it gets the downloads.
+- The Wear OS companion can play from a Jellyfin server on its own, and switch between the server's addresses when automatic switching is on.
 
 ## [0.8.13] - 2026-12-22
 
