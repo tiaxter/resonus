@@ -7,7 +7,8 @@
  *  - the theme, as the dark appearance paints it: the accent (the wallpaper's
  *    when `systemAccent` is on), the corner ladder and the text size. The
  *    watch is always on true black, so the background tint and the light
- *    accent stay here.
+ *    accent stay here. The language goes with it, so the watch speaks the
+ *    one picked here and not its own.
  *  - the active server profile, with the token and salt the app already
  *    keeps. The password only goes along for the profiles that cannot work
  *    without it (cleartext auth). A Jellyfin one has its session token, user
@@ -25,6 +26,8 @@ interface WearTheme {
   accent: string;
   borderStyle: string;
   textScale: number;
+  /** A tag of `LANGUAGES`, such as `pt-BR`. */
+  language: string;
 }
 
 interface WearServer {
@@ -57,6 +60,7 @@ function currentTheme(): WearTheme {
     accent: system?.dark ?? s.accentColor,
     borderStyle: s.borderStyle,
     textScale: TEXT_SCALE[s.textSize] ?? 1,
+    language: s.language,
   };
 }
 
@@ -94,6 +98,9 @@ export function initWearSync(): void {
 
   let lastTheme = '';
   const syncTheme = () => {
+    // Until they are read these are the factory values, and the watch would
+    // change language, and back, for nothing.
+    if (!useSettings.getState().hydrated) return;
     const theme = currentTheme();
     const key = keyOf(theme);
     if (key === lastTheme) return;
