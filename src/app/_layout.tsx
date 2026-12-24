@@ -40,6 +40,7 @@ import { installAppFont, setAppFont } from '@/lib/appFont';
 import { initAppLocale } from '@/lib/appLocale';
 import { startDiscordPresence } from '@/lib/discordPresence';
 import { initHomeWidget } from '@/lib/homeWidget';
+import { initWearRemote } from '@/lib/wearRemote';
 import { initWearSync } from '@/lib/wearSync';
 import { loadCustomFont } from '@/lib/customFont';
 import { removeLegacyRadioCovers } from '@/lib/legacyRadioCovers';
@@ -248,6 +249,8 @@ export default function RootLayout() {
     initHomeWidget();
     // The Wear OS companion: theme and server, handed over as they change.
     initWearSync();
+    // And the watch as a remote control for the player.
+    initWearRemote();
     // The language in Android's per-app language setting, both ways.
     initAppLocale();
   }, []);

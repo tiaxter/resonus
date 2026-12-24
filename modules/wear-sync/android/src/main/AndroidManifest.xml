@@ -1,1 +1,19 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" />
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <application>
+    <!-- Hears the watch's remote control. Exported because Play services is what
+         calls it; only our own app on the watch, signed with the same key, can
+         send to it. Declared here rather than listened to at runtime so that a
+         press also reaches a phone app that is in the background. -->
+    <service
+      android:name="expo.modules.wearsync.WearCommandService"
+      android:exported="true">
+      <intent-filter>
+        <action android:name="com.google.android.gms.wearable.MESSAGE_RECEIVED" />
+        <data
+          android:host="*"
+          android:pathPrefix="/resonus/command"
+          android:scheme="wear" />
+      </intent-filter>
+    </service>
+  </application>
+</manifest>
