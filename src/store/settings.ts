@@ -25,22 +25,24 @@ import {
   applyThemePreference,
   applyThemeSchedule,
   DEFAULT_ACCENT,
+  PLAIN_ACCENT,
   isThemePreference,
   type BackgroundTint,
   type BorderStyle,
   type ThemeMode,
   type ThemePreference,
 } from '@/theme';
+import { art } from '@/lib/artPalette';
 import { profileScopeId, useAuthStore } from './auth';
 
 // The field is named `color` (not `value`) on purpose: Reanimated warns
 // excessively when it sees any `.value` inside an inline style, even if it's
 // not a shared value. Using `color` avoids that false positive in the Theme
 // picker.
-/** Selectable accent colors (same vibrant palette; green by default). */
+/** Selectable accent colors (same vibrant palette; the default is in `ART_OPTIONS`). */
 export const ACCENT_OPTIONS: { name: string; color: string }[] = [
-  // Sorted by hue (rainbow), with the default green first.
-  { name: 'Green', color: DEFAULT_ACCENT },
+  // Sorted by hue (rainbow), from the green the app used to come in.
+  { name: 'Green', color: '#1DB954' },
   { name: 'Teal', color: '#1FC7B6' },
   { name: 'Cyan', color: '#2CC4E0' },
   { name: 'Blue', color: '#4E9BF5' },
@@ -55,6 +57,34 @@ export const ACCENT_OPTIONS: { name: string; color: string }[] = [
   // After the rainbow, having no hue: a silver with the same touch of blue as
   // the dark greys.
   { name: 'Gray', color: '#C3C8D2' },
+];
+
+/** The palette, plus no colour at all, which only an accent can be. */
+export const ACCENT_CHOICES = [{ name: 'White', color: PLAIN_ACCENT }, ...ACCENT_OPTIONS];
+
+/** The app's own colours (see `artPalette`), the bright ones. */
+export const ART_OPTIONS: { name: string; color: string }[] = [
+  { name: 'Mint', color: art.mint },
+  { name: 'Teal', color: art.teal },
+  { name: 'Sky', color: art.sky },
+  { name: 'Lilac', color: art.lilac },
+  { name: 'Rose', color: art.rose },
+  { name: 'Brick', color: art.brick },
+  { name: 'Tangerine', color: art.tangerine },
+  { name: 'Mustard', color: art.mustard },
+  { name: 'Sage', color: art.sage },
+  { name: 'Cream', color: art.cream },
+];
+
+/** The deep ones, for a plain background in the dark theme: the bright ones
+ *  darkened to where text reads on them come out as mud. */
+export const ART_DEEP_OPTIONS: { name: string; color: string }[] = [
+  { name: 'Forest', color: art.forest },
+  { name: 'Lagoon', color: art.lagoon },
+  { name: 'Navy', color: art.navy },
+  { name: 'Plum', color: art.plum },
+  { name: 'Wine', color: art.wine },
+  { name: 'Olive', color: art.olive },
 ];
 
 // Base settings key. Settings are PER PROFILE: each one stores under
@@ -382,6 +412,9 @@ export type LyricsAlign = 'left' | 'center';
 export type MiniPlayerButtons = 'favorite' | 'next' | 'previousNext' | 'none';
 /** The corners of the cover art in the player. */
 export type CoverCorners = 'square' | 'rounded' | 'round';
+/** What the player's cover is drawn as (see `StyledCover`). */
+export const COVER_STYLES = ['normal', 'vinyl', 'cd', 'case', 'cassette'] as const;
+export type CoverStyle = (typeof COVER_STYLES)[number];
 
 /**
  * When a song that is downloaded plays from the file instead of the server.
@@ -469,9 +502,8 @@ const HOME_SECTION_KEYS: HomeSectionKey[] = [
  */
 export const DEFAULT_HOME_SECTIONS: HomeSection[] = [
   { key: 'discover', enabled: true },
-  // The personalised artist radios, built from this server's play counts.
-  { key: 'radios', enabled: true },
   { key: 'playlists', enabled: true },
+  { key: 'recentlyAdded', enabled: true },
   // The queues that were listened to. Draws nothing until one has ended, so
   // like the podcasts it costs nobody a row on a first run.
   { key: 'savedQueues', enabled: true },
@@ -481,13 +513,14 @@ export const DEFAULT_HOME_SECTIONS: HomeSection[] = [
   // and the ones to carry on with — draws nothing until a hearted show has
   // something not fully listened, so it costs nobody a row either.
   { key: 'nextEpisode', enabled: true },
-  { key: 'recentlyAdded', enabled: true },
   { key: 'newReleases', enabled: true },
   { key: 'recentlyPlayed', enabled: true },
   { key: 'mostPlayed', enabled: true },
   { key: 'mostPlayedSongs', enabled: true },
   // The songs this phone played last, from its own history: asks nothing.
   { key: 'recentSongs', enabled: true },
+  // The personalised artist radios, built from this server's play counts.
+  { key: 'radios', enabled: true },
   { key: 'randomSongs', enabled: true },
   { key: 'randomAlbums', enabled: true },
   { key: 'randomArtists', enabled: true },
@@ -709,9 +742,7 @@ export const DEFAULT_BOTTOM_TABS: BottomTab[] = [
   { key: 'search', enabled: true },
   { key: 'explore', enabled: true },
   { key: 'library', enabled: true },
-  // Settings, for whoever goes there often enough to want it one tap away. Off:
-  // the gear on Home already leads there.
-  { key: 'options', enabled: false },
+  { key: 'options', enabled: true },
   // Explore's sections, for whoever wants one a tap away. Off: Explore has them all.
   { key: 'browse-albums', enabled: false },
   { key: 'browse-artists', enabled: false },
@@ -1090,6 +1121,8 @@ interface SettingsState extends Omit<AutoSetters, CustomSetter> {
   radioCount: number;
   /** A radio draws another round when its songs run out. */
   radioEndless: boolean;
+  /** What is rated this many stars or fewer is not offered: 0 (off) to 4. */
+  hideRatedUpTo: number;
   /**
    * Whether the app measures itself (Settings › About → Diagnostics). On for
    * everybody, since a report from the phone with the problem is worth more
@@ -1219,6 +1252,10 @@ interface SettingsState extends Omit<AutoSetters, CustomSetter> {
   /** The time right of the seek bar counts down what is left, not the length. */
   showRemainingTime: boolean;
   coverCorners: CoverCorners;
+  /** The player's cover as itself, a record, a CD, a CD case or a cassette. */
+  coverStyle: CoverStyle;
+  /** Whether that object moves while the music plays: the disc turns, the record slides out. */
+  coverStyleMotion: boolean;
   /** Which corner ladder the app draws: this one or the flatter one. */
   borderStyle: BorderStyle;
   /** Size of the text inside the app, on top of the phone's own setting. */
@@ -1252,6 +1289,9 @@ interface SettingsState extends Omit<AutoSetters, CustomSetter> {
   albumFullBleed: boolean;
   /** The album page over its cover, blurred, as the player can be. */
   albumBlurredCover: boolean;
+  /** The cover's colour behind the header of an album page, and of a playlist. */
+  albumCoverColor: boolean;
+  playlistCoverColor: boolean;
   /** Where an album's version shows (#406). */
   albumVersion: AlbumVersionDisplay;
   navbarPills: boolean;
@@ -1534,6 +1574,9 @@ function snapshot(get: () => SettingsState): Persisted {
   return out as Persisted;
 }
 
+/** Up to how many stars can be left out of what the app picks; 0 is off. */
+export const HIDE_RATED_OPTIONS = [0, 1, 2, 3, 4];
+
 /** Factory default values for all preferences. */
 /** Lengths offered for the pause and resume fade, in ms. 0 is off. */
 export const PAUSE_FADE_OPTIONS = [0, 150, 300, 600] as const;
@@ -1556,6 +1599,8 @@ const DEFAULTS = {
   playerFullBleed: false,
   albumFullBleed: false,
   albumBlurredCover: false,
+  albumCoverColor: false,
+  playlistCoverColor: false,
   albumVersion: 'inline' as AlbumVersionDisplay,
   navbarPills: false,
   miniPlayerPills: false,
@@ -1593,6 +1638,7 @@ const DEFAULTS = {
   radiosEnabled: true,
   radioCount: 9,
   radioEndless: true,
+  hideRatedUpTo: 0,
   // Off: measuring is for somebody who is being asked to measure. Everyone
   // else was paying for a report they will never send.
   diagnostics: false,
@@ -1637,6 +1683,8 @@ const DEFAULTS = {
   miniPlayerProgress: true,
   showRemainingTime: false,
   coverCorners: 'rounded' as CoverCorners,
+  coverStyle: 'normal' as CoverStyle,
+  coverStyleMotion: true,
   borderStyle: 'round' as BorderStyle,
   textSize: 'normal' as TextSize,
   preferDownloads: 'always' as PreferDownloads,
@@ -1903,6 +1951,9 @@ function applySaved(raw: unknown, set: (partial: Partial<SettingsState>) => void
   // Radios row is what hides them, and there are always nine. A switch turned
   // off before, with no way left to turn it back on, would hide them for good.
   set({ radiosEnabled: true, radioCount: DEFAULTS.radioCount });
+  if (HIDE_RATED_OPTIONS.includes(parsed.hideRatedUpTo as number)) {
+    set({ hideRatedUpTo: parsed.hideRatedUpTo as number });
+  }
   if (TRANSCODE_FORMATS.includes(parsed.streamFormat as TranscodeFormat)) {
     set({ streamFormat: parsed.streamFormat as TranscodeFormat });
   }
@@ -2022,6 +2073,9 @@ function applySaved(raw: unknown, set: (partial: Partial<SettingsState>) => void
   }
   if (oneOf(parsed.coverCorners, ['square', 'rounded', 'round'] as const)) {
     set({ coverCorners: parsed.coverCorners });
+  }
+  if (oneOf(parsed.coverStyle, COVER_STYLES)) {
+    set({ coverStyle: parsed.coverStyle });
   }
   if (oneOf(parsed.borderStyle, ['round', 'pointier'] as const)) {
     set({ borderStyle: parsed.borderStyle });
@@ -2625,6 +2679,8 @@ export const PLAYER_LOOK_KEYS = [
   'playerBackground',
   'playerFullBleed',
   'fitCoverArt',
+  'coverStyle',
+  'coverStyleMotion',
   'showAlbumInfo',
   'showAudioQuality',
   'showRating',
@@ -2656,6 +2712,8 @@ export const LIST_LOOK_KEYS = [
   'showGenreChips',
   'albumFullBleed',
   'albumBlurredCover',
+  'albumCoverColor',
+  'playlistCoverColor',
   'albumVersion',
   'coverCorners',
   'borderStyle',

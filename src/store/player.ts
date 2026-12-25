@@ -86,7 +86,9 @@ import {
   queueKeyFor,
   removeFrom,
   restoreRemoved,
+  resumableAt,
   shuffleOn,
+  songOver,
   unshuffled,
   type RepeatMode,
 } from '@/lib/queue';
@@ -122,6 +124,7 @@ import { usePlayCounts } from './playCounts';
 import { usePlayHistory } from './playHistory';
 import { useSavedQueues } from './savedQueues';
 import { isIncognito } from './incognito';
+import { ratingsReady, songsToShuffle, songWanted } from './ratings';
 import { activeArtworkEndpoint, scrobbleThresholdSec, useSettings, type TranscodeFormat } from './settings';
 import { cachedUri, useSongCache } from './songCache';
 import { useToast } from './toast';
@@ -1859,7 +1862,7 @@ async function radioCandidates(auth: SubsonicAuth, seed: Song, have: Set<string>
   const take = (songs: Song[]) => {
     for (const s of dealt(songs)) {
       if (picked.length >= BATCH_SIZE) return;
-      if (s.url || seen.has(s.id)) continue;
+      if (s.url || seen.has(s.id) || !songWanted(s, seed.artistId)) continue;
       const artist = s.artistId ?? s.artist ?? '';
       const n = perArtist.get(artist) ?? 0;
       if (n >= MAX_PER_ARTIST) continue;
@@ -1942,7 +1945,8 @@ async function extendWithArtistCatalog(auth: SubsonicAuth, artistId: string, hre
     // The queue may have moved on while the server answered.
     if (st.sourceHref !== href) return false;
     const have = new Set(st.queue.map((s) => s.id));
-    const fresh = songs.filter((s) => !have.has(s.id) && !s.url);
+    // Rated low is skipped, though not for who it is by: that was asked for.
+    const fresh = songs.filter((s) => !have.has(s.id) && !s.url && songWanted(s, artistId));
     // Nothing new: the album was already in the queue (it came from "Play
     // discography", or its songs are the popular ones). On to the next.
     if (fresh.length === 0) continue;
@@ -1989,6 +1993,17 @@ function extendWithRadio(radioId: string, href: string, tail: string): Promise<b
   })();
   radioRound = { tail, done };
   return done;
+}
+
+/**
+ * `songsToShuffle`, unless it leaves nothing that can play with no connection.
+ * A Home radio is left as it is: its songs were chosen already, and its artist
+ * belongs in it however they are rated.
+ */
+function toShuffle(songs: Song[], href?: string): Song[] {
+  if (radioOfQueue(href ?? null)) return songs;
+  const kept = songsToShuffle(songs);
+  return useAuthStore.getState().offline && !kept.some(playableOffline) ? songs : kept;
 }
 
 async function maybeQueueAutoplay() {
@@ -2077,11 +2092,12 @@ async function fetchAutoplay(
   const seed = radioMode ? (radioSeed ?? last) : last;
   let similar: Song[];
   try {
+    await ratingsReady();
     // The backup tiers (artist, genre) only in radio: normal autoplay
     // behaves as before.
     similar = radioMode
       ? await radioCandidates(auth, seed, new Set([seed.id, ...queue.map((s) => s.id)]))
-      : await getSimilarSongs(auth, last.id, 20);
+      : (await getSimilarSongs(auth, last.id, 20)).filter((s) => songWanted(s));
   } catch {
     return false; // without autoplay: playback will stop at the end, as before
   }
@@ -2145,11 +2161,20 @@ function nextIndex(_manual: boolean): number | null {
 let queuedNext: { index: number; id: string } | null = null;
 
 /**
+ * The song the player stopped at the end of, or null. A source queued behind a
+ * finished one is not queued: the player takes it as the one to play now. With
+ * a new list on its way in, that was its second song, so whatever was played
+ * after a queue ran out skipped its first.
+ */
+let endedOn: string | null = null;
+
+/**
  * Point of entry for every source change. `replace()` installs a new media
  * source and drops whatever was queued behind it, so the memo can't outlive it.
  */
 function replaceSource(p: AudioPlayer, source: AudioSource) {
   queuedNext = null;
+  endedOn = null;
   p.replace(source);
 }
 
@@ -2220,6 +2245,8 @@ function scheduleNextSource(force = false) {
   }
   const p = activePlayer();
   if (!p) return;
+  // Songs added behind the one that ended are fine, and carry on by themselves.
+  if (endedOn && (queueTakesOver || endedOn !== currentSong(st)?.id)) return;
   // Repeating one song is the native `loop`, which a source holding only part
   // of the song cannot do (see `applyLoop`). What comes after that source is
   // the same song from the beginning: queued here, the player joins them by
@@ -3342,6 +3369,8 @@ function onStatus(status: AudioStatus, live = false) {
   }
   // Sound: whatever it took, this track is not the failing one any more.
   if (status.playing) playerFailed = false;
+  if (status.didJustFinish) endedOn = currentSong(prev)?.id ?? null;
+  else if (status.playing) endedOn = null;
   if (status.playing && errorTrackId) {
     errorTrackId = null;
     errorAttempts = 0;
@@ -4446,11 +4475,22 @@ async function applySavedQueue(
 ): Promise<boolean> {
   const songs = payload.queue;
   if (songs.length === 0) return false;
-  const index = Math.min(Math.max(0, payload.index ?? 0), songs.length - 1);
+  const stoppedAt = Math.min(Math.max(0, payload.index ?? 0), songs.length - 1);
+  let index = stoppedAt;
+  if (useAuthStore.getState().offline) {
+    const at = resumableAt(songs, stoppedAt, playableOffline);
+    // Asked for by hand, the queue on screen and what it plays stay as they are.
+    if (at === -1 && !yieldToPlaying) {
+      useToast.getState().show(tg('Nothing here is downloaded'));
+      return false;
+    }
+    if (at !== -1) index = at;
+  }
   // An episode's own record is newer: the queue is rewritten far less often.
   const positionSec =
     (await storedEpisodeResume(songs[index])) ??
-    (typeof payload.positionSec === 'number' && Number.isFinite(payload.positionSec)
+    // The second is the song's it stopped at, not that of one played instead.
+    (index === stoppedAt && typeof payload.positionSec === 'number' && Number.isFinite(payload.positionSec)
       ? Math.max(0, payload.positionSec)
       : 0);
   // A queue that started during the lookup above owns the player now: what was
@@ -4489,11 +4529,23 @@ async function applySavedQueue(
       : {}),
   });
   // Load the track (without playing) and leave the position ready.
-  await loadIndex(index, false);
+  const loaded = await loadIndex(index, false);
   // A tap that landed while this was loading owns the player now. What is left
   // here belongs to the queue being restored, and running it against another
   // one would drop somebody else's song at the position this one was left at.
   if (usePlayerStore.getState().queue !== songs) return true;
+  if (!loaded) {
+    // What the player still holds is another queue's song: Play loads this one
+    // instead of sounding that (#420).
+    try {
+      activePlayer()?.pause();
+    } catch {
+      // ignore
+    }
+    playerFailed = true;
+    usePlayerStore.setState({ positionSec, isPlaying: false });
+    return true;
+  }
   if (positionSec > 0) seekActive(positionSec);
   usePlayerStore.setState({ positionSec, isPlaying: false });
   return true;
@@ -4566,6 +4618,30 @@ export const jamDeck = {
   async load(songs: Song[], playing: boolean, source: string): Promise<boolean> {
     usePlayerStore.setState({ queue: songs, index: 0, queuedCount: 0, source, sourceHref: null });
     return loadIndex(0, playing);
+  },
+
+  /** Stops for good, and leaves on screen what there was: a queue empty even
+   *  for a moment closes the player. */
+  unload() {
+    const { queue, index, source, positionSec, durationSec } = usePlayerStore.getState();
+    void usePlayerStore.getState().reset(); // done in one go, nothing to wait for
+    attachAppState();
+    usePlayerStore.setState({ queue, index, source, positionSec, durationSec });
+  },
+
+  /** On screen only: nothing is loaded, so nothing is asked of the server. */
+  show(songs: Song[], positionSec: number, source: string) {
+    usePlayerStore.setState({
+      queue: songs,
+      index: 0,
+      queuedCount: 0,
+      source,
+      sourceHref: null,
+      positionSec,
+      durationSec: songs[0]?.duration ?? 0,
+      isPlaying: false,
+      isBuffering: false,
+    });
   },
 
   /** To the millisecond, straight from the player; null while it has no answer. */
@@ -4682,11 +4758,13 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     const dealAll = opts?.shuffled && songs.length > 1;
     const deal = !dealAll && get().shuffle && songs.length > 1;
     const first = songs[startIndex];
-    const queued = dealAll
-      ? dealt(songs)
-      : deal
-        ? [first, ...dealt(songs.filter((_, i) => i !== startIndex))]
-        : songs;
+    // Shuffling is the app choosing, so what is rated low stays out of it.
+    // The song that was tapped is not chosen by the app and always stays.
+    const others =
+      dealAll || deal
+        ? toShuffle(dealAll ? songs : songs.filter((_, i) => i !== startIndex), sourceHref)
+        : [];
+    const queued = dealAll ? dealt(others) : deal ? [first, ...dealt(others)] : songs;
     const at = dealAll || deal ? 0 : startIndex;
     // What is on screen right now, kept in case the new queue never manages to
     // play. The list goes in before it is loaded on purpose, since that is what
@@ -4896,6 +4974,11 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     stopBgRetry();
     gaveUp = null;
     endBootQuiet(true);
+    // The queue ran out: on to whatever was added since, or the song again.
+    if (songOver(get())) {
+      void loadIndex(nextIndex(false) ?? get().index, true);
+      return;
+    }
     if (remoteKind()) {
       if (get().isPlaying) {
         remotePause();
@@ -5116,7 +5199,11 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     }
     set(next);
     if (removal.wasCurrent) {
-      await loadIndex(next.index, get().isPlaying);
+      // Nothing came after it: the one before is left ready, not played again.
+      const more = index < next.queue.length;
+      // Loading does not stop a player that is already running.
+      if (!more && !remoteKind()) activePlayer()?.pause();
+      await loadIndex(next.index, get().isPlaying && more);
       scheduleSync();
       return undefined;
     }
@@ -5380,6 +5467,9 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
     // on. Only once it came in — the archive keeps what the device really has.
     if (applied && usePlayerStore.getState().queue === saved.queue) {
       useSavedQueues.getState().adoptLive(saved);
+      // Offline it may have come back on another song: its entry goes there too,
+      // or the next opening would take the two for different queues.
+      if (get().index !== saved.index) useSavedQueues.getState().updateLive(payloadOf(get(), Date.now()));
     }
     return applied;
   },
@@ -5415,6 +5505,7 @@ export const usePlayerStore = create<PlayerState>((set, get) => ({
       //  and the entry that was live before would follow it instead.
       if (archive.entries.some((e) => e.id === which.id)) archive.markLive(which.id);
       else void archive.adoptLive(payload);
+      if (get().index !== payload.index) archive.updateLive(payloadOf(get(), Date.now()));
     }
     queueTakesOver = false;
     return applied;

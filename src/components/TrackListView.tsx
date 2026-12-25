@@ -3,13 +3,13 @@
  * and a collapsing fixed bar) and the song list. Shared by album and playlist
  * screens.
  */
+import { DownloadButton, DownloadMeta } from '@/components/HeaderDownload';
 import Icon from '@/components/Icon';
 import { Image } from 'expo-image';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Link, usePathname, useRouter } from 'expo-router';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type MutableRefObject, type ReactNode } from 'react';
 import {
-  ActivityIndicator,
   Animated,
   type FlatList,
   Keyboard,
@@ -44,12 +44,14 @@ import { useScreenBottomPadding } from '@/hooks/useScreenBottomPadding';
 import { centredPadding, useScreenSize } from '@/hooks/useScreenSize';
 import { useSelectionMenu } from '@/hooks/useSelectionMenu';
 import { useT } from '@/i18n';
+import { useIsSource } from '@/hooks/useIsSource';
 import { artistTargets } from '@/lib/artistNav';
 import { easedFade } from '@/lib/fade';
 import { haptic } from '@/lib/haptics';
 import { listPerf, reorderListPerf } from '@/lib/listPerf';
 import { applyDrag } from '@/lib/listOrder';
 import { useArtistPicker } from '@/store/artistPicker';
+import { usePlaying } from '@/store/jam';
 import { usePlayerStore } from '@/store/player';
 import { CHIP_PAD_H, CHIP_PAD_V, colors, fontSize, radius, spacing, themed, tracking } from '@/theme';
 import { motion } from '@/theme/motion';
@@ -90,6 +92,8 @@ const WIDE_GRADIENT_H = 240;
  *  cover's own colour belongs. Tall enough for any pull; one view, no paint
  *  cost at rest, where it hangs off screen. */
 const OVERSCROLL_H = 1200;
+/** The longest a header waits for its cover's colour before coming in without it. */
+const TINT_WAIT_MS = 1000;
 /** Lines of the description shown before "Show more". */
 const DESCRIPTION_LINES = 2;
 
@@ -173,6 +177,10 @@ interface Props {
   };
   /** Gradient/bar color if there's no cover with a dominant color. */
   accentColor?: string;
+  /** False while `accentColor` is still being read off the wide cover, which waits for it. */
+  accentKnown?: boolean;
+  /** False for a header in the page's own colour: nothing is read off the cover. */
+  coverColor?: boolean;
   /** A cover to lay, blurred, behind the whole page in place of the
    *  colour's gradient: the album's, as the player can be. */
   blurredBackdrop?: string;
@@ -204,6 +212,8 @@ interface Props {
   episodeInfo?: Map<string, { description?: string; publishedAt?: number; fresh: boolean; played: boolean }>;
   /** Offline download button (album/playlist header). */
   download?: {
+    /** Its key in the store, for the figures in the metadata line. */
+    groupKey: string;
     status: 'none' | 'active' | 'done';
     /** Progress 0..1 while `status` is 'active'. */
     progress: number;
@@ -292,6 +302,8 @@ export function TrackListView({
   hideCover,
   wideCover,
   accentColor,
+  accentKnown = true,
+  coverColor = true,
   blurredBackdrop,
   songs,
   currentId,
@@ -325,17 +337,27 @@ export function TrackListView({
   // middle of the screen rather than a button's width to the left of it.
   const titleInset = centredPadding(screenW, spacing.lg) + PLAY_SIZE + spacing.md;
   const bottomPad = useScreenBottomPadding();
-  const tint = useCoverTint(tintUri ?? coverUri);
-  const dominant = tint.color;
+  const tint = useCoverTint(coverColor && !accentColor ? (tintUri ?? coverUri) : undefined);
+  // An album opens on its cover's colour and moves to its first song's: while
+  // that one is read the first stays, not the plain grey.
+  const [lastTint, setLastTint] = useState(tint.known ? tint.color : undefined);
+  if (tint.known && tint.color !== lastTint) setLastTint(tint.color);
+  const dominant = tint.known ? tint.color : (lastTint ?? tint.color);
+  const tintReady = accentColor ? accentKnown : tint.known;
   // A cover read for the first time fades its tint in over the page, instead
   // of the header being painted the plain grey and jumping to the colour a
   // moment later. One already read is there from the first frame.
-  const tintIn = useRef(new Animated.Value(tint.known ? 1 : 0)).current;
+  const tintIn = useRef(new Animated.Value(tintReady ? 1 : 0)).current;
   useEffect(() => {
-    if (!tint.known) return;
-    Animated.timing(tintIn, { toValue: 1, duration: motion.duration.fade, useNativeDriver: true }).start();
-  }, [tint.known, tintIn]);
-  const headerColor = accentColor ?? dominant;
+    const show = () =>
+      Animated.timing(tintIn, { toValue: 1, duration: motion.duration.fade, useNativeDriver: true }).start();
+    if (tintReady) return show();
+    // A cover that cannot be read is not waited for: the wide one is behind this too.
+    const timer = setTimeout(show, TINT_WAIT_MS);
+    return () => clearTimeout(timer);
+  }, [tintReady, tintIn]);
+  // Solid even over an app background: the bar covers the rows under it.
+  const headerColor = coverColor ? (accentColor ?? dominant) : colors.background;
   // The wash over the blurred cover follows how light the cover is.
   const wash = useCoverWash(blurredBackdrop);
   const washStyle = useMemo(() => [styles.backdropWash, { backgroundColor: wash }], [wash]);
@@ -343,8 +365,8 @@ export function TrackListView({
   // This page is what is playing (it started the queue): the big button is the
   // player's own play/pause then, rather than starting the list over.
   const pathname = usePathname();
-  const isSource = usePlayerStore((s) => !!s.sourceHref && s.sourceHref === pathname && s.queue.length > 0);
-  const playing = usePlayerStore((s) => s.isPlaying);
+  const isSource = useIsSource(pathname);
+  const playing = usePlaying();
   const toggle = usePlayerStore((s) => s.toggle);
   const showPause = isSource && playing;
   const pressPlay = () => {
@@ -501,13 +523,16 @@ export function TrackListView({
    *  worklet callbacks with nowhere to run, which is what made a row arm a drag
    *  and then never move. And the pan must not carry the upward `failOffsetY`
    *  the ordinary one uses to cancel a scroll — a drag that may travel up a
-   *  list is the same pan — nor an `activeOffsetY`, which delays `onBegin` past
-   *  the touchdown the library measures the drag from.
+   *  list is the same pan. It does wait for a vertical move, either way: left to
+   *  start on any travel it took a sideways one first, and cancelled the row's
+   *  swipe, which asks for more. `onBegin` still comes at the touchdown the
+   *  library measures the drag from.
    *
    *  A worklet sees numbers, not the app's state, so it answers only the travel
    *  it can see and hands the rest of the decision over to JS.
    */
   const revealPanList = Gesture.Pan()
+    .activeOffsetY([-10, 10])
     .onChange((e) => {
       'worklet';
       if (e.translationY > 60) {
@@ -664,6 +689,8 @@ export function TrackListView({
     outputRange: [1, 0],
     extrapolate: 'clamp',
   });
+  // The wide cover comes in with the colour it fades into, not before it.
+  const wideOpacity = Animated.multiply(coverOpacity, tintIn);
   const barContentOpacity = scrollY.interpolate({
     inputRange: [collapse * 0.5, collapse * 0.85],
     outputRange: [0, 1],
@@ -764,9 +791,10 @@ export function TrackListView({
   // (which moves no offset, so nothing driven by the offset can follow it)
   // takes it along with the buttons beside it. From there the copy over the
   // bar, sitting on exactly the same spot at the switch. Both on the native
-  // driver, so the swap lands on one frame.
+  // driver. The copy is whole before the other starts to go: a scroll can rest
+  // between the two, and two half-faded circles let the page through.
   const slotOpacity = scrollY.interpolate({
-    inputRange: [behindAt - 1, behindAt],
+    inputRange: [behindAt, behindAt + 1],
     outputRange: [1, 0],
     extrapolate: 'clamp',
   });
@@ -1113,6 +1141,8 @@ export function TrackListView({
             width: screenW,
             height: OVERSCROLL_H,
             marginTop: -OVERSCROLL_H,
+            // The header's own gap, or a strip of page shows over the picture.
+            marginBottom: -spacing.xs,
             marginHorizontal: -centredPadding(screenW, spacing.lg),
             backgroundColor: headerColor,
           }}
@@ -1128,7 +1158,7 @@ export function TrackListView({
             {
               width: screenW,
               height: wideH,
-              opacity: coverOpacity,
+              opacity: wideOpacity,
               marginHorizontal: -centredPadding(screenW, spacing.lg),
             },
           ]}
@@ -1228,10 +1258,12 @@ export function TrackListView({
           ) : null}
         </View>
       ) : null}
-      {showExplicit || meta ? (
+      {showExplicit || meta || download?.status === 'active' ? (
         <View style={styles.metaRow}>
           {showExplicit ? <ExplicitBadge status="explicit" /> : null}
-          {meta ? <Text style={styles.meta}>{meta}</Text> : null}
+          <DownloadMeta groupKey={download?.groupKey} style={styles.meta}>
+            {meta ? <Text style={styles.meta}>{meta}</Text> : null}
+          </DownloadMeta>
         </View>
       ) : null}
       {/* Deliberately quiet: same weight as the metadata line above, so
@@ -1267,34 +1299,11 @@ export function TrackListView({
             />
           ) : null}
           {download ? (
-            <Pressable
-              hitSlop={10}
-              accessibilityRole="button"
-              accessibilityLabel={
-                download.status === 'done' ? t('Remove download') : t('Download')
-              }
+            <DownloadButton
+              status={download.status}
+              progress={download.progress}
               onPress={download.onPress}
-              style={styles.downloadWrap}
-            >
-              {download.status === 'active' ? (
-                <>
-                  <ActivityIndicator size="small" color={colors.accent} />
-                  <Text style={[styles.downloadProgress, { color: colors.accent }]}>
-                    {Math.round(download.progress * 100)}%
-                  </Text>
-                </>
-              ) : (
-                <Icon
-                  name={
-                    download.status === 'done'
-                      ? 'arrow-down-circle'
-                      : 'arrow-down-circle-outline'
-                  }
-                  size={26}
-                  color={download.status === 'done' ? colors.accent : colors.textSecondary}
-                />
-              )}
-            </Pressable>
+            />
           ) : null}
           {onSort ? (
             <Pressable
@@ -1402,7 +1411,7 @@ export function TrackListView({
           included - its handler answers for the number the same way the
           ordinary list's listener does (see `dragScroll`, and the reads the
           two share in `scrolledTo`). */}
-      {searching || blurredBackdrop ? null : (
+      {searching || blurredBackdrop || (!coverColor && !wideCover) ? null : (
         <Animated.View
           pointerEvents="none"
             style={[
@@ -1929,17 +1938,6 @@ const styles = themed((colors) => ({
     flexDirection: 'row',
     alignItems: 'center',
     gap: spacing.lg,
-  },
-  downloadWrap: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
-  },
-  downloadProgress: {
-    color: colors.accent,
-    fontSize: fontSize.xs,
-    fontWeight: '500',
-    minWidth: 32,
   },
   actionsRight: {
     flexDirection: 'row',

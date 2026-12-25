@@ -19,11 +19,13 @@ import {
   type SubsonicAuth,
 } from '@/api/backend';
 import { renewedCredentials } from '@/lib/renewCredentials';
+import { isActiveProfile, same, sameSource } from '@/lib/profileIdentity';
 import { primaryUrl } from '@/lib/serverUrls';
 import { bump, timed } from '@/lib/perfLog';
-import { clearLocalCatalog, folderSetKey } from '@/lib/localLibrary';
+import { clearLocalCatalog } from '@/lib/localLibrary';
 import { deleteProfileData } from '@/lib/profileData';
 import { avatarKey, useAvatars } from './avatars';
+import { settleUndo } from './toast';
 import { setOfflineMode } from '@/api/netGate';
 import { clearProfileCache, queryClient } from '@/lib/query';
 import { deleteItem, getItem, setItem } from '@/lib/storage';
@@ -69,38 +71,6 @@ export type Profile = ServerProfile | OfflineProfile;
 function withUrls(a: SubsonicAuth): SubsonicAuth {
   if (a.urls && a.urls.length > 0) return a;
   return { ...a, urls: [a.serverUrl] };
-}
-
-/** Is this the account currently signed in? Compared the same way profiles
- *  are, so an alternative URL of the same account still counts as itself. */
-function sameAccount(auth: SubsonicAuth | null, profile: ServerProfile): boolean {
-  if (!auth) return false;
-  return same({ ...auth, _type: 'server' }, profile);
-}
-
-function same(a: Profile, b: Profile): boolean {
-  if (a._type === 'offline' && b._type === 'offline') {
-    return a.name === b.name;
-  }
-  if (a._type === 'server' && b._type === 'server') {
-    if (a.username !== b.username) return false;
-    if (primaryUrl(a) === primaryUrl(b)) return true;
-    // Signing in again through an alternative URL of the same account (the
-    // remote one while away from home, say) is the SAME profile. Matching only
-    // by primary URL forked a duplicate whose scope id is different, so its
-    // settings, pins and covers all looked wiped.
-    const au = a.urls ?? [a.serverUrl];
-    const bu = b.urls ?? [b.serverUrl];
-    return au.some((u) => bu.includes(u));
-  }
-  return false;
-}
-
-function sameSource(a: OfflineSource, b: OfflineSource): boolean {
-  if (a.mode === 'folder' && b.mode === 'folder') {
-    return folderSetKey(a.uris) === folderSetKey(b.uris);
-  }
-  return a.mode === b.mode;
 }
 
 /** The local profile's stored name when no folder names it. Never shown (the
@@ -293,6 +263,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   },
 
   login: async (serverUrl, username, password, serverType, plainAuth, apiKey) => {
+    await settleUndo();
     const base = await makeAuth(serverUrl, username, password, serverType, plainAuth, apiKey);
     const auth: ServerProfile = {
       ...base,
@@ -338,6 +309,8 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   },
 
   switchProfile: async (profile) => {
+    // A removal still waiting behind its «Undo» is for the server being left.
+    await settleUndo();
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     await require('./player').usePlayerStore.getState().reset(true);
     // The recents are not wiped on the way out any more: they are the leaving
@@ -403,7 +376,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   removeProfile: async (profile) => {
     // Signed into the one being removed: leave it first, or its music would be
     // deleted from under a session still playing it.
-    if (profile._type === 'server' && sameAccount(get().auth, profile)) {
+    if (isActiveProfile(profile, get())) {
       await get().logout();
     }
     const profiles = get().profiles.filter((p) => !same(p, profile));
@@ -710,6 +683,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   },
 
   logout: async () => {
+    await settleUndo();
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     await require('./player').usePlayerStore.getState().reset(true);
     await deleteItem(ACTIVE_KEY);

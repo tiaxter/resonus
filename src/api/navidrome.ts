@@ -380,7 +380,12 @@ function toSong(m: NdSong): Song {
 }
 
 /** Authenticated GET returning JSON, retrying once with a fresh token. */
-async function ndJson<T>(auth: SubsonicAuth, path: string, init: RequestInit = {}): Promise<T> {
+async function ndJson<T>(
+  auth: SubsonicAuth,
+  path: string,
+  init: RequestInit = {},
+  read: (res: Response) => Promise<T> = (res) => res.json() as Promise<T>,
+): Promise<T> {
   for (const fresh of [false, true]) {
     const token = await ndLogin(auth, fresh);
     // By the endpoint and not by the whole path: the sort and the window are
@@ -405,7 +410,7 @@ async function ndJson<T>(auth: SubsonicAuth, path: string, init: RequestInit = {
       if (res.status === 403) throw new NavidromeError('Not allowed', 'forbidden');
       if (res.status === 404) throw new NavidromeError('The server does not support it', 'unsupported');
       if (!res.ok) throw new NavidromeError(`Server error (${res.status})`, 'other');
-      return { retry: false as const, value: (await res.json()) as T };
+      return { retry: false as const, value: await read(res) };
     });
     if (answer.retry) continue;
     return answer.value;
@@ -451,6 +456,51 @@ export async function listSongs(
   for (const id of libraryIds ?? []) q.append('library_id', id);
   const rows = await ndJson<NdSong[]>(auth, `/api/song?${q.toString()}`);
   return Array.isArray(rows) ? rows.map(toSong) : [];
+}
+
+/** How many songs these libraries hold: the total a list's header carries. */
+export async function countSongs(auth: SubsonicAuth, libraryIds: string[]): Promise<number> {
+  const q = new URLSearchParams({ _start: '0', _end: '1' });
+  for (const id of libraryIds) q.append('library_id', id);
+  const total = await ndJson(auth, `/api/song?${q.toString()}`, {}, async (res) =>
+    res.headers.get('x-total-count'),
+  );
+  if (!total || !Number.isFinite(Number(total))) throw new NavidromeError('No total', 'unsupported');
+  return Number(total);
+}
+
+/** Rows per page of the rated ones, and pages read at most. */
+const RATED_PAGE = 200;
+const RATED_PAGES = 40;
+
+/**
+ * This user's ratings of artists or albums, by id. The rated ones come first
+ * and `has_rating` leaves the rest out; a server that does not know the filter
+ * either fails, and the caller has another way, or sends the rest behind them,
+ * where the first one without a rating is the end.
+ */
+export async function listRated(
+  auth: SubsonicAuth,
+  kind: 'artist' | 'album',
+): Promise<Record<string, number>> {
+  const out: Record<string, number> = {};
+  for (let page = 0; page < RATED_PAGES; page++) {
+    const q = new URLSearchParams({
+      _sort: 'rating',
+      _order: 'DESC',
+      _start: String(page * RATED_PAGE),
+      _end: String((page + 1) * RATED_PAGE),
+      has_rating: 'true',
+    });
+    const rows = await ndJson<{ id: string; rating?: number }[]>(auth, `/api/${kind}?${q.toString()}`);
+    if (!Array.isArray(rows)) throw new NavidromeError('Unexpected answer', 'other');
+    for (const r of rows) {
+      if (!r.rating) return out;
+      out[r.id] = r.rating;
+    }
+    if (rows.length < RATED_PAGE) break;
+  }
+  return out;
 }
 
 /**

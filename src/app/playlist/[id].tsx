@@ -41,6 +41,7 @@ import { useAuthStore } from '@/store/auth';
 import { useAutoDownloads } from '@/store/autoDownloads';
 import { groupDownloadState, useDownloads } from '@/store/downloads';
 import { usePins } from '@/store/pins';
+import { useFolderSheet, usePlaylistFolders } from '@/store/playlistFolders';
 import { currentSong, usePlayerStore } from '@/store/player';
 import { useSettings } from '@/store/settings';
 import { showUndoToast, useToast } from '@/store/toast';
@@ -58,6 +59,7 @@ export default function PlaylistScreen() {
   const lang = useSettings((s) => s.language);
   const showListArtwork = useSettings((s) => s.showListArtwork);
   const showPlaylistDescription = useSettings((s) => s.showPlaylistDescription);
+  const playlistCoverColor = useSettings((s) => s.playlistCoverColor);
   const queryClient = useQueryClient();
   const toast = useToast((s) => s.show);
   const canShare = useCanShare();
@@ -204,17 +206,14 @@ export default function PlaylistScreen() {
     }
     router.back();
     showUndoToast(t('Playlist deleted'), t('Undo'), {
-      commit: () => {
+      commit: () =>
         deletePlaylist(id)
           .then(() => {
             usePins.getState().unpin(`playlist:${id}`);
-            return queryClient.invalidateQueries({ queryKey: ['playlists'] });
+            usePlaylistFolders.getState().move(id, null);
           })
-          .catch(() => {
-            useToast.getState().show(t("Couldn't complete the action"));
-            queryClient.invalidateQueries({ queryKey: ['playlists'] });
-          });
-      },
+          .catch(() => useToast.getState().show(t("Couldn't complete the action"))),
+      refresh: () => void queryClient.invalidateQueries({ queryKey: ['playlists'] }),
       undo: () => {
         if (prev) queryClient.setQueryData(['playlists'], prev);
         else queryClient.invalidateQueries({ queryKey: ['playlists'] });
@@ -329,30 +328,30 @@ export default function PlaylistScreen() {
         : t('{n} removed from playlist', { n: indices.length }),
       t('Undo'),
       {
-        commit: () => {
-          void (async () => {
-            try {
-            // We rewrite the list to the final state (the original minus the
-            // removed ones) instead of removing by index: it's a "set", identical
-            // online and offline, so there's no index mismatch or double delete
-            // if the deferred commit falls in offline mode. If the result is an
-            // empty list, the index method is the proven one.
-              if (prev) {
-                const finalIds = prev.songs.filter((_, i) => !drop.has(i)).map((s) => s.id);
-                if (finalIds.length > 0) {
-                  await reorderPlaylist(id, finalIds);
-                } else {
-                  for (const i of [...indices].sort((a, b) => b - a)) {
-                    await removeFromPlaylist(id, i);
-                  }
+        commit: async () => {
+          try {
+          // We rewrite the list to the final state (the original minus the
+          // removed ones) instead of removing by index: it's a "set", identical
+          // online and offline, so there's no index mismatch or double delete
+          // if the deferred commit falls in offline mode. If the result is an
+          // empty list, the index method is the proven one.
+            if (prev) {
+              const finalIds = prev.songs.filter((_, i) => !drop.has(i)).map((s) => s.id);
+              if (finalIds.length > 0) {
+                await reorderPlaylist(id, finalIds);
+              } else {
+                for (const i of [...indices].sort((a, b) => b - a)) {
+                  await removeFromPlaylist(id, i);
                 }
               }
-            } catch {
-              useToast.getState().show(t("Couldn't complete the action"));
             }
-            queryClient.invalidateQueries({ queryKey: key });
-            queryClient.invalidateQueries({ queryKey: ['playlists'] });
-          })();
+          } catch {
+            useToast.getState().show(t("Couldn't complete the action"));
+          }
+        },
+        refresh: () => {
+          void queryClient.invalidateQueries({ queryKey: key });
+          void queryClient.invalidateQueries({ queryKey: ['playlists'] });
         },
         undo: () => {
           if (prev) queryClient.setQueryData(key, prev);
@@ -396,6 +395,7 @@ export default function PlaylistScreen() {
         description={showPlaylistDescription ? data.playlist.comment : undefined}
         meta={metaParts.join(' · ')}
         coverUri={coverArtUrl(data.playlist.coverArt ?? data.playlist.id, COVER.card)}
+        coverColor={playlistCoverColor}
         onCoverPress={
           data.playlist.coverArt || data.songs.length > 0 ? () => setCoverOpen(true) : undefined
         }
@@ -418,7 +418,7 @@ export default function PlaylistScreen() {
         onSort={data.songs.length > 1 ? openSort : undefined}
         download={
           !offline && data.songs.length > 0
-            ? { ...download, onPress: onDownloadPress }
+            ? { ...download, groupKey: `playlist:${id}`, onPress: onDownloadPress }
             : undefined
         }
         emptyState={
@@ -570,6 +570,15 @@ export default function PlaylistScreen() {
             >
               <Icon name="create-outline" size={24} color={colors.text} />
               <Text style={styles.actionText}>{t('Edit playlist')}</Text>
+            </Pressable>
+            <Pressable
+              style={({ pressed }) => [styles.action, pressed && { opacity: 0.6 }]}
+              onPress={() =>
+                close(() => useFolderSheet.getState().open({ kind: 'move', playlist: data.playlist }))
+              }
+            >
+              <Icon name="folder-outline" size={24} color={colors.text} />
+              <Text style={styles.actionText}>{t('Move to a folder')}</Text>
             </Pressable>
             {hasOrder && data.songs.length > 1 ? (
               <Pressable

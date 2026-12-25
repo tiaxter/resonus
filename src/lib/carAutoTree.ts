@@ -18,6 +18,7 @@ import { queryClient } from '@/lib/query';
 import { profileScopeId } from '@/store/auth';
 import { useLastPlayed } from '@/store/lastPlayed';
 import { usePlayerStore } from '@/store/player';
+import { albumWanted, ratingsReady } from '@/store/ratings';
 import { useSettings } from '@/store/settings';
 import { type CarNode, type CarTree } from './carAuto';
 
@@ -64,6 +65,8 @@ const nodeTitles = new Map<string, string>();
  *  any album's songs, and emptying them there left a tap in the car with no
  *  way to tell which collection the song it was handed belongs to. */
 let mapsProfile: string | null = null;
+/** Fetches that failed, ever: what a build compares to know it is whole. */
+let failures = 0;
 
 /** Runs `fn` over `items` with at most `n` in parallel (avoids 429). */
 async function mapConcurrent<T>(items: T[], n: number, fn: (item: T) => Promise<void>): Promise<void> {
@@ -284,6 +287,7 @@ export async function buildBrowseTree(deep = true): Promise<CarTree> {
   // Home's shelves. Through the query cache, with the keys the screens use:
   // Home asks for these very lists, and the car was asking again for its own
   // copy on every launch. Whoever gets there first pays; the other reads it.
+  await ratingsReady();
   const shelves = await Promise.all(
     HOME_SHELVES.map(async (s) => {
       const albums = await queryClient
@@ -292,7 +296,7 @@ export async function buildBrowseTree(deep = true): Promise<CarTree> {
           queryFn: () => data.getAlbumList(s.type, HOME_SIZE),
         })
         .catch(() => [] as Album[]);
-      return { title: tg(s.titleKey), albums: albums.slice(0, HOME_SHELF_SIZE) };
+      return { title: tg(s.titleKey), albums: albums.filter(albumWanted).slice(0, HOME_SHELF_SIZE) };
     }),
   );
   if (profile !== profileScopeId()) return { nodes: {}, profile };
@@ -371,6 +375,7 @@ export async function buildBrowseTree(deep = true): Promise<CarTree> {
   // the whole library.
   if (!deep) return { nodes: tree, partial: true, profile };
 
+  const failedBefore = failures;
   // The songs of each playlist, so they can be browsed and not only played
   // whole. Capped like everything else here: a car that is never plugged in
   // should not cost a request per playlist on every launch (#50). The cap
@@ -398,7 +403,7 @@ export async function buildBrowseTree(deep = true): Promise<CarTree> {
     fillArtist(tree, id, profile),
   );
 
-  return { nodes: tree, profile };
+  return { nodes: tree, profile, failed: failures > failedBefore };
 }
 
 // ── The songs inside one collection ──────────────────────────────────────────
@@ -412,6 +417,7 @@ async function fillAlbum(tree: Record<string, CarNode[]>, id: string, profile: s
     tree[parent] = songs.map((s) => songNode(s, parent));
     parentTracks.set(parent, tree[parent].map((n) => n.id));
   } catch {
+    failures += 1;
     tree[parent] = [];
   }
 }
@@ -443,12 +449,18 @@ async function fillPlaylist(tree: Record<string, CarNode[]>, id: string, profile
     tree[parent] = songs.map((s) => songNode(s, parent));
     parentTracks.set(parent, tree[parent].map((n) => n.id));
   } catch {
+    failures += 1;
     tree[parent] = [];
   }
 }
 
 /** Top songs and albums, and the songs of the first few of those. */
-async function fillArtist(tree: Record<string, CarNode[]>, id: string, profile: string): Promise<void> {
+async function fillArtist(
+  tree: Record<string, CarNode[]>,
+  id: string,
+  profile: string,
+  albumsToFill = MAX_ARTIST_ALBUMS,
+): Promise<void> {
   if (profile !== profileScopeId()) return;
   const parent = `artist:${id}`;
   try {
@@ -459,10 +471,11 @@ async function fillArtist(tree: Record<string, CarNode[]>, id: string, profile: 
     const children: CarNode[] = [...top.map((s) => songNode(s, parent)), ...albums.map(albumNode)];
     tree[parent] = children;
     parentTracks.set(parent, children.filter((n) => n.playable).map((n) => n.id));
-    for (const a of albums.slice(0, MAX_ARTIST_ALBUMS)) {
+    for (const a of albums.slice(0, albumsToFill)) {
       if (!tree[`album:${a.id}`]) await fillAlbum(tree, a.id, profile);
     }
   } catch {
+    failures += 1;
     tree[parent] = [];
   }
 }
@@ -537,11 +550,13 @@ export async function handleBrowsePlay(mediaId: string, parentId?: string): Prom
     const parent = parts[1] || parentId;
     const songId = parts.slice(2).join('|');
     // Native children can survive a process restart while the JS tap maps do
-    // not. Resolve that album before selecting a track from its saved list.
+    // not. Resolve that list before selecting a track from its saved one.
     const profile = profileScopeId();
     if (profile !== mapsProfile) return;
-    if (parent?.startsWith('album:') && !parentTracks.has(parent)) {
-      await buildAlbumChildren(parent, profile).catch(() => null);
+    if (parent && !parentTracks.has(parent)) {
+      if (parent.startsWith('album:')) await buildAlbumChildren(parent, profile).catch(() => null);
+      else if (parent.startsWith('playlist:')) await fillPlaylist({}, parent.slice('playlist:'.length), profile);
+      else if (parent.startsWith('artist:')) await fillArtist({}, parent.slice('artist:'.length), profile, 0);
       if (profile !== profileScopeId()) return;
     }
     const ids = parent ? parentTracks.get(parent) : undefined;

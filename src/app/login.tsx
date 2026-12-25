@@ -6,7 +6,6 @@ import {
   ActivityIndicator,
   BackHandler,
   KeyboardAvoidingView,
-  Modal,
   Platform,
   Pressable,
   ScrollView,
@@ -26,9 +25,11 @@ import {
 import { Dialog } from '@/components/Dialog';
 import { ensureAudioPermission, pickFolder } from '@/lib/localLibrary';
 import { LOGIN_PROBLEM_TEXT, loginProblem } from '@/lib/loginError';
+import { accountLabel } from '@/lib/serverLogo';
 import { ProfileAvatar } from '@/components/ProfileAvatar';
 import { consumeAddProfile } from '@/lib/loginIntent';
 import { avatarKey } from '@/store/avatars';
+import { PageModal } from '@/components/PageModal';
 import { useToast } from '@/store/toast';
 import { useT } from '@/i18n';
 import { LANGUAGES } from '@/i18n/languages';
@@ -86,7 +87,12 @@ function ProfileRow({ profile, onTap, onRemove }: {
             </Text>
           </View>
         </Pressable>
-        <Pressable hitSlop={10} onPress={onRemove}>
+        <Pressable
+        hitSlop={10}
+        accessibilityRole="button"
+        accessibilityLabel={t('Remove profile')}
+        onPress={onRemove}
+      >
           <Icon name="close" size={20} color={colors.textMuted} />
         </Pressable>
       </View>
@@ -111,7 +117,12 @@ function ProfileRow({ profile, onTap, onRemove }: {
           </Text>
         </View>
       </Pressable>
-      <Pressable hitSlop={10} onPress={onRemove}>
+      <Pressable
+        hitSlop={10}
+        accessibilityRole="button"
+        accessibilityLabel={t('Remove profile')}
+        onPress={onRemove}
+      >
         <Icon name="close" size={20} color={colors.textMuted} />
       </Pressable>
     </View>
@@ -513,7 +524,7 @@ export default function LoginScreen() {
                             value={apiKey}
                             onValueChange={setApiKey}
                             trackColor={{ false: colors.control, true: colors.accent }}
-                            thumbColor={colors.knob}
+                            thumbColor={apiKey ? colors.knobOn : colors.knob}
                           />
                         </View>
                       ) : null}
@@ -531,7 +542,7 @@ export default function LoginScreen() {
                             value={plainAuth}
                             onValueChange={setPlainAuth}
                             trackColor={{ false: colors.control, true: colors.accent }}
-                            thumbColor={colors.knob}
+                            thumbColor={plainAuth ? colors.knobOn : colors.knob}
                           />
                         </View>
                       ) : null}
@@ -562,10 +573,8 @@ export default function LoginScreen() {
         </ScrollView>
       </KeyboardAvoidingView>
 
-      <Modal
+      <PageModal
         visible={showAll}
-        animationType="slide"
-        presentationStyle="pageSheet"
         onRequestClose={() => setShowAll(false)}
       >
         <SafeAreaView style={styles.modalSafe} edges={['top']}>
@@ -589,12 +598,10 @@ export default function LoginScreen() {
             ))}
           </ScrollView>
         </SafeAreaView>
-      </Modal>
+      </PageModal>
 
-      <Modal
+      <PageModal
         visible={showLanguages}
-        animationType="slide"
-        presentationStyle="pageSheet"
         onRequestClose={() => setShowLanguages(false)}
       >
         <SafeAreaView style={styles.modalSafe} edges={['top']}>
@@ -626,7 +633,7 @@ export default function LoginScreen() {
             ))}
           </ScrollView>
         </SafeAreaView>
-      </Modal>
+      </PageModal>
 
       <Dialog
         visible={!!removing}
@@ -635,8 +642,8 @@ export default function LoginScreen() {
         // already on the phone and stays there.
         message={
           removing && !isOffline(removing)
-            ? t('Its downloads and its offline copy of the library will be deleted from this device.')
-            : t('The music on your device is not touched.')
+            ? `${accountLabel(removing)}\n\n${t('Its downloads and its offline copy of the library will be deleted from this device.')}`
+            : `${t('Local profile')}\n\n${t('The music on your device is not touched.')}`
         }
         confirmLabel={t('Remove')}
         destructive

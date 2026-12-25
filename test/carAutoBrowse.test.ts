@@ -30,6 +30,7 @@ const hooks = registerHooks({ resolve(name, context, next) {
       }
       export async function getStarred(){return {songs:[],albums:Array.from({length:18},(_,i)=>album('star-'+i)),artists:[]}}
       export async function getPlaylists(){return []}
+      export async function getPlaylist(id){s.calls.push(id);return {songs:await s.load()}}
       export async function getAlbum(id){s.calls.push(id);return {songs:id===s.target?await s.load():[{id:id+'-song',title:'Track',albumId:id}]}}
     `,
     '@/i18n': 'export const tg=x=>x;export const songsLabel=n=>String(n);',
@@ -38,6 +39,7 @@ const hooks = registerHooks({ resolve(name, context, next) {
       times:Object.fromEntries(Array.from({length:15},(_,i)=>['/album/recent-'+i,100-i])),
       names:Object.fromEntries(Array.from({length:15},(_,i)=>['/album/recent-'+i,'Recent '+i]))
     })};`,
+    '@/store/ratings': 'export const albumWanted=()=>true;export const ratingsReady=async()=>{};',
     '@/store/player': prelude + 'export const usePlayerStore={getState:()=>({playQueue:async(songs,index)=>s.queues.push({songs,index})})};',
     '@/store/settings': 'export const useSettings={getState:()=>({language:"en"})};',
   };
@@ -112,6 +114,26 @@ describe('Android Auto album loading on demand', () => {
     assert.equal(state.calls.length, 1);
     assert.equal(state.queues[0].songs.length, 38);
     assert.equal(state.queues[0].index, 20);
+  });
+
+  it('queues a whole playlist when its native cached tracks outlive the JS maps', async () => {
+    await treeModule.buildBrowseTree(false);
+    await treeModule.handleBrowsePlay('track|playlist:mix|song-7');
+    assert.equal(state.queues[0].songs.length, 38);
+    assert.equal(state.queues[0].index, 7);
+  });
+
+  it('says when a full tree has something missing', async () => {
+    assert.equal((await treeModule.buildBrowseTree(true)).failed, false);
+    queryClient.clear();
+    queryClient.setDefaultOptions({ queries: { retry: false } });
+    state.target = 'star-0';
+    state.load = async () => { throw new Error('down'); };
+    try {
+      assert.equal((await treeModule.buildBrowseTree(true)).failed, true);
+    } finally {
+      state.target = target;
+    }
   });
 
   it('shares concurrent requests through the existing album query cache', async () => {

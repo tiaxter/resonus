@@ -1,8 +1,10 @@
 /** Full-screen player (modal): cover art, progress and controls. */
 import { albumHref } from '@/lib/albumHref';
+import { inkOnArtwork } from '@/lib/artworkColors';
 import { playerArtworkLayout } from '@/lib/artworkLayout';
 import { useArtworkAnimationAllowed } from '@/hooks/useArtworkMotionAllowed';
 import Icon from '@/components/Icon';
+import { OnDot } from '@/components/OnDot';
 import MaterialIcons from '@expo/vector-icons/MaterialIcons';
 import { Image } from 'expo-image';
 import { LinearGradient } from 'expo-linear-gradient';
@@ -46,6 +48,7 @@ import {
 } from '@/components/AnimatedArtworkView';
 import { ExplicitBadge } from '@/components/ExplicitBadge';
 import { FavoriteButton } from '@/components/FavoriteButton';
+import { StyledCover } from '@/components/StyledCover';
 import { CoverLyrics, LyricsCard } from '@/components/LyricsCard';
 import { MarqueeText } from '@/components/MarqueeText';
 import { JamCatchUp, JamControl, JamCoverPeople, JamFloats, useJamWaiting } from '@/components/jam/JamPlayer';
@@ -54,7 +57,7 @@ import { SpeedSheet } from '@/components/SpeedSheet';
 import { StarRating } from '@/components/StarRating';
 import { StatusBar } from 'expo-status-bar';
 import { BleedArtwork } from '@/components/BleedArtwork';
-import { useArtworkEdgeColor } from '@/hooks/useArtworkEdgeColor';
+import { useArtworkEdgeColor, useWarmArtworkEdges } from '@/hooks/useArtworkEdgeColor';
 import { useAnimatedCover } from '@/hooks/useAnimatedCover';
 import { useAnimatedArtwork } from '@/hooks/useAnimatedArtwork';
 import { useAudioRoute } from '@/hooks/useAudioRoute';
@@ -62,6 +65,7 @@ import { toneOf, useCoverWash, useDominantColor } from '@/hooks/useDominantColor
 import { useFavoriteIds } from '@/hooks/useFavoriteIds';
 import { useLocalProfile } from '@/hooks/useLocalProfile';
 import { useLyrics } from '@/hooks/useLyrics';
+import { usePlayGlyph } from '@/hooks/usePlayGlyph';
 import { useScreenSize } from '@/hooks/useScreenSize';
 import { secondsLabel, useT } from '@/i18n';
 import { playerOnTop, revealOffset } from '@/lib/playerReveal';
@@ -70,6 +74,7 @@ import { routeLook } from '@/lib/audioRouteTypes';
 import { formatGroupedDeviceLabel } from '@/lib/format';
 import { applyStarChange, resyncFavorites } from '@/lib/favoritesCache';
 import { haptic } from '@/lib/haptics';
+import { listeners } from '@/lib/jam';
 import { SkipPeek } from '@/components/SkipPeek';
 import { localHttpAvailable } from '@/lib/localHttp';
 import { pushOnce } from '@/lib/pushOnce';
@@ -79,7 +84,7 @@ import { getItem, setItem } from '@/lib/storage';
 import { requestSearchFocus } from '@/lib/tabOrigin';
 import { useArtistPicker } from '@/store/artistPicker';
 import { useAuthStore } from '@/store/auth';
-import { jamAvailable, jamName, leaderOf, useJam } from '@/store/jam';
+import { jamAvailable, jamName, leaderOf, useJam, usePlaying } from '@/store/jam';
 import { openJamSheet } from '@/store/jamSheet';
 import { useJukebox } from '@/store/jukebox';
 import {
@@ -92,6 +97,7 @@ import {
   useLiveInfo,
   usePlayerStore,
 } from '@/store/player';
+import { setPlayerLeaving } from '@/store/playerLeaving';
 import { usePlaylistPicker } from '@/store/playlistPicker';
 import { useSettings, type CoverTapAction } from '@/store/settings';
 import { useSongMenu } from '@/store/songMenu';
@@ -260,6 +266,7 @@ function SleepButton({ onPress, color }: { onPress: () => void; color: string })
       style={styles.bottomButton}
     >
       <Icon name="moon-outline" size={26} color={on ? colors.accent : color} />
+      <OnDot on={on} />
       {endsAt ? (
         <Text style={styles.speedText}>
           {`${Math.max(1, Math.ceil((endsAt - Date.now()) / 60_000))}′`}
@@ -317,8 +324,7 @@ export default function PlayerScreen() {
   const mixSeed = usePlayerStore(mixSeedOf);
   // Set only while what plays is a song someone added to the queue by hand.
   const queuedNow = usePlayerStore(playingQueued);
-  const isPlaying = usePlayerStore((s) => s.isPlaying);
-  const isBuffering = usePlayerStore((s) => s.isBuffering);
+  const isPlaying = usePlaying();
   const durationSec = usePlayerStore((s) => s.durationSec);
   const shuffle = usePlayerStore((s) => s.shuffle);
   const repeat = usePlayerStore((s) => s.repeat);
@@ -358,6 +364,8 @@ export default function PlayerScreen() {
   const marqueeTitles = useSettings((s) => s.marqueeTitles);
   const playerButtons = useSettings((s) => s.playerButtons);
   const coverCorners = useSettings((s) => s.coverCorners);
+  const coverStyle = useSettings((s) => s.coverStyle);
+  const coverStyleMotion = useSettings((s) => s.coverStyleMotion);
   const buttonsLayout = useSettings((s) => s.playerButtonsLayout);
   const spreadButtons = buttonsLayout === 'spread';
   const local = useLocalProfile();
@@ -370,10 +378,12 @@ export default function PlayerScreen() {
   const hasAccount = useAuthStore((s) => !!s.auth);
   const canJam = useAuthStore((s) => jamAvailable(s.auth, s.offline));
   const jamRole = useJam((s) => s.role);
-  const jamCount = useJam((s) => s.state?.members.length ?? 0);
+  const jamCount = useJam((s) => listeners(s.state?.members));
+  const jamRemote = useJam((s) => s.remote);
   const jamLeader = useJam((s) => leaderOf(s.state)?.user ?? '');
   const jamPaused = useJam((s) => s.paused);
   const jamWaiting = useJamWaiting();
+  const playGlyph = usePlayGlyph(!!jamWaiting);
   // A follower without the controls gets a vote and a way to add instead.
   // Shuffle and repeat belong to whoever leads, whatever the others may do.
   const inOthersJam = useJam((s) => s.role === 'guest');
@@ -504,12 +514,13 @@ export default function PlayerScreen() {
     staticFullBleed: playerFullBleed, hasCover: !!cover, landscape,
   });
   const fullBleed = artworkLayout === 'fullBleed';
+  const [inlineLyrics, setInlineLyrics] = useState(false);
   const isAnimatedCover = artworkLayout === 'background' && animatedImage;
   // The original background variant uses the square clip. Full bleed fits it
   // inside the artwork frame; cover mode renders it only in the carousel.
   const animatedVideoBackground = artworkLayout !== 'cover' ? animatedClips?.square : null;
-  const topRgb = /^#[\da-f]{6}$/i.test(topEdge) ? [1, 3, 5].map((i) => parseInt(topEdge.slice(i, i + 2), 16)) : [0, 0, 0];
-  const headerInk = fullBleed ? (topRgb[0] * 0.299 + topRgb[1] * 0.587 + topRgb[2] * 0.114 > 155 ? '#171717' : '#ffffff') : colors.text;
+  // With the lyrics in place of the cover the header sits on the page's colour.
+  const headerInk = fullBleed && !inlineLyrics ? inkOnArtwork(topEdge) : colors.text;
   // The backdrop holds the previous artwork on purpose while the next decodes,
   // so on its own it cannot tell "not decoded yet" from "never will be". Coming
   // back from the background is the second case (see `useRedrawOnReturn`), and
@@ -720,6 +731,9 @@ export default function PlayerScreen() {
   // The swipe-to-close gesture should only work when scrolled to the top;
   // otherwise it would steal the gesture when returning from the lyrics card.
   const [atTop, setAtTop] = useState(true);
+  /** Scrolled until the cover's top is off the status bar. */
+  const [pastCover, setPastCover] = useState(false);
+  const pastCoverSV = useSharedValue(false);
 
   // Cover art swipe: left → next, right → previous. It mirrors the prev/next
   // buttons, which don't wrap: you can't go back before the first track, and
@@ -745,6 +759,7 @@ export default function PlayerScreen() {
   });
   const prevCover = coverOf(prevSong);
   const nextCover = coverOf(nextSong);
+  useWarmArtworkEdges(mayBleed ? nextCover : undefined);
   /**
    * Net committed advances of the carousel: integer mirror of `-offset/W` at
    * rest. It is kept twice on purpose. `spins` is React's, because it decides
@@ -759,6 +774,21 @@ export default function PlayerScreen() {
    */
   const [spins, setSpins] = useState(0);
   const spinsSV = useSharedValue(0);
+  /** The song about to change was reached by swiping: the strip is there already. */
+  const swiped = useRef(false);
+  /**
+   * Any other change to a neighbour (the buttons, a song ending) moves the
+   * strip on as well, at once: its cover is already drawn one panel away.
+   * Loading it into the centred panel left a hole there for a few frames.
+   */
+  const [strip, setStrip] = useState({ id: song?.id, next: nextSong?.id, prev: prevSong?.id, moved: 0 });
+  if (strip.id !== song?.id || strip.next !== nextSong?.id || strip.prev !== prevSong?.id) {
+    const changed = !!song && strip.id !== song.id;
+    const by = !changed || swiped.current ? 0 : song.id === strip.next ? 1 : song.id === strip.prev ? -1 : 0;
+    if (changed) swiped.current = false;
+    if (by) setSpins((n) => n + by);
+    setStrip({ id: song?.id, next: nextSong?.id, prev: prevSong?.id, moved: strip.moved + by });
+  }
   const offset = useSharedValue(0);
   const dragBase = useSharedValue(0);
   /**
@@ -774,6 +804,15 @@ export default function PlayerScreen() {
     stepSV.value = screenW;
     offset.value = -spinsSV.value * screenW;
   }, [screenW, stepSV, offset, spinsSV]);
+  const movedSeen = useRef(0);
+  useLayoutEffect(() => {
+    const by = strip.moved - movedSeen.current;
+    movedSeen.current = strip.moved;
+    if (!by) return;
+    const to = spinsSV.value + by;
+    spinsSV.value = to;
+    offset.value = -to * screenW;
+  }, [strip.moved, screenW, offset, spinsSV]);
   /**
    * The strip travelled, so the song follows it. Where to is worked out here
    * and not in the gesture: `canNext` and `canPrev` are as old as the closure
@@ -798,6 +837,7 @@ export default function PlayerScreen() {
       offset.value = withSpring(-spinsSV.value * screenW, { damping: 20, stiffness: 200 });
       return;
     }
+    swiped.current = true;
     setSpins((n) => n + advance);
     // A swipe across the cover is ⏭ with a finger, not picking a song out of a
     // list, and it is the very gesture #110 is about: stepping past a track in
@@ -856,7 +896,6 @@ export default function PlayerScreen() {
   const canOpenLyrics = !!song && canLyrics && (lyricsLoading || !!lyrics);
   // What tap does based on setting: «inline» shows lyrics in place of the
   // cover (toggle), «screen» opens the full screen, «none» nothing.
-  const [inlineLyrics, setInlineLyrics] = useState(false);
   // When the song changes, go back to the cover (each song is tapped separately).
   useEffect(() => {
     setInlineLyrics(false);
@@ -979,6 +1018,7 @@ export default function PlayerScreen() {
     })
     .onEnd((e) => {
       if (e.translationY > DISMISS_THRESHOLD || e.velocityY > 800) {
+        scheduleOnRN(setPlayerLeaving, true);
         transY.value = withTiming(screenH, { duration: motion.duration.move }, (f) => {
           if (f) scheduleOnRN(closePlayer);
         });
@@ -992,6 +1032,7 @@ export default function PlayerScreen() {
   // at the bottom; it is released here, once it is off the screen for good.
   useEffect(() => () => {
     revealOffset.value = -1;
+    setPlayerLeaving(false);
   }, []);
   const rootStyle = useAnimatedStyle(() => ({
     transform: [{ translateY: revealOffset.value >= 0 ? revealOffset.value : transY.value }],
@@ -1013,6 +1054,11 @@ export default function PlayerScreen() {
       // Only on the crossing, not on every frame: this one is a React state,
       // it decides whether the drag-to-dismiss gesture is armed.
       scheduleOnRN(setAtTop, next);
+    }
+    const past = e.contentOffset.y > headerHeight + screenW * 0.3;
+    if (past !== pastCoverSV.value) {
+      pastCoverSV.value = past;
+      scheduleOnRN(setPastCover, past);
     }
   });
 
@@ -1227,6 +1273,7 @@ export default function PlayerScreen() {
             style={styles.bottomButton}
           >
             <Icon name="people-outline" size={26} color={jamRole === 'off' ? ink : colors.accent} />
+            <OnDot on={jamRole !== 'off'} />
           </Pressable>
         ) : null;
       case 'queue':
@@ -1253,7 +1300,11 @@ export default function PlayerScreen() {
   return (
     <GestureDetector gesture={dismissPan}>
       <Animated.View style={[styles.root, rootStyle]}>
-        {fullBleed ? <StatusBar style={headerInk === '#171717' ? 'dark' : 'light'} /> : null}
+        {/* Only while the cover is what the status bar sits on: scrolled down
+            to the lyrics, or under another screen, the page's own applies. */}
+        {fullBleed && !inlineLyrics && !pastCover && isFocused ? (
+          <StatusBar style={headerInk === '#171717' ? 'dark' : 'light'} />
+        ) : null}
         {fullBleed ? (
           // Match the cover gradient's endpoint in the same React render.
           // A separately animated base can retain its old shade on return
@@ -1265,8 +1316,16 @@ export default function PlayerScreen() {
         {fullBleed && !inlineLyrics ? (
           <Animated.View pointerEvents="none" style={[StyleSheet.absoluteFill, animatedBgStyle]}>
             <View style={{ height: insets.top + headerHeight, backgroundColor: topEdge }} />
-            <BleedArtwork uri={cover} width={screenW} height={screenW} color={bottomEdge}
-              topColor={topEdge} video={animatedVideoBackground} autoplay={animatedCovers} onAnimatedDetected={onCoverLoad} />
+            {/* The next cover, decoded before its turn as the carousel does, so
+                a skip does not go through an empty frame. */}
+            {nextCover && nextCover !== cover ? (
+              <Cover uri={nextCover} size={screenW} contentFit={fitCoverArt ? 'contain' : 'cover'} transition={0} autoplay={false}
+                style={styles.nextBleed} />
+            ) : null}
+            <BleedArtwork uri={cover} width={screenW} coverHeight={screenW} color={bottomEdge}
+              // On a short screen the title starts before the picture ends.
+              height={coverBoxH > 0 ? Math.min(screenW, coverBoxH) : screenW}
+              topColor={topEdge} contentFit={fitCoverArt ? 'contain' : 'cover'} video={animatedVideoBackground} autoplay={animatedCovers} onAnimatedDetected={onCoverLoad} />
           </Animated.View>
         ) : animatedVideoBackground && cover ? (
           /* The endpoint clip itself, unblurred, over the whole screen. */
@@ -1418,7 +1477,7 @@ export default function PlayerScreen() {
                   {(jamRole === 'lead' ? t('Your Jam') : t("{name}'s Jam", { name: jamName(jamLeader) })).toUpperCase()}
                 </Text>
                 <Text style={[styles.topSource, { color: headerInk }]} numberOfLines={1}>
-                  {jamWaiting ?? t('{count} listening', { count: jamCount })}
+                  {jamWaiting ?? (jamRemote ? t('No sound on this phone') : t('{count} listening', { count: jamCount }))}
                 </Text>
               </>
             ) : sourceLabel ? (
@@ -1512,7 +1571,32 @@ export default function PlayerScreen() {
                     <Animated.View key={k} style={[styles.coverPane, paneStyle]}>
                       {/* With lyrics in place the cover is hidden: the lyrics
                           (transparent background) sit on top of the player background. */}
-                      {paneSong && !inlineLyrics ? (
+                      {paneSong && !inlineLyrics && coverStyle !== 'normal' ? (
+                        // Still, even when the cover could move: the object is
+                        // what moves here.
+                        <StyledCover
+                          look={coverStyle}
+                          size={coverSize}
+                          picture={(size) => (
+                            <Cover
+                              uri={paneCover}
+                              size={size}
+                              style={styles.squareCover}
+                              contentFit={fitCoverArt ? 'contain' : 'cover'}
+                              transition={0}
+                              autoplay={false}
+                              onAnimatedDetected={rel === 0 ? onCoverLoad : undefined}
+                              placeholderIcon={paneSong.url ? 'radio' : 'musical-notes'}
+                            />
+                          )}
+                          // Without motion the record stays out of its sleeve.
+                          playing={isPlaying || !coverStyleMotion}
+                          spinning={rel === 0 && isPlaying && motionAllowed && coverStyleMotion}
+                          id={paneSong.id}
+                          tintUri={paneCover}
+                          progress={rel === 0 ? undefined : 0}
+                        />
+                      ) : paneSong && !inlineLyrics ? (
                         <>
                         <Cover
                           uri={paneCover}
@@ -1570,6 +1654,7 @@ export default function PlayerScreen() {
               onLayout={(e) => setStarsH(e.nativeEvent.layout.height)}
             >
               <StarRating
+                kind="song"
                 id={song.id}
                 rating={song.userRating}
                 size={24}
@@ -1734,6 +1819,7 @@ export default function PlayerScreen() {
                     size={26}
                     color={shuffle ? colors.accent : ink}
                   />
+                  <OnDot on={shuffle} />
                 </Pressable>
                 <Pressable
                   hitSlop={10}
@@ -1770,7 +1856,10 @@ export default function PlayerScreen() {
               style={[styles.playButton, { backgroundColor: playFill }]}
               accessibilityRole="button"
               accessibilityLabel={isPlaying ? t('Pause') : t('Play')}
-              onPress={toggle}
+              onPress={() => {
+                playGlyph.release();
+                toggle();
+              }}
                // Real stop: stops and clears queue, mini player and
                // notification. No need to close the player manually: the
                // "no song" effect already closes it, and the Undo toast stays
@@ -1792,14 +1881,14 @@ export default function PlayerScreen() {
                   way in. Centred as it comes, the icon still reads as pushed
                   right, so the box itself moves left - padding on the right,
                   the only side with room to take it. */}
-              {isBuffering || jamWaiting ? (
+              {playGlyph.glyph === 'spinner' ? (
                 <ActivityIndicator size="small" color={playInk} />
               ) : (
                 <Icon
-                  name={isPlaying ? 'pause' : 'play'}
+                  name={playGlyph.glyph}
                   size={34}
                   color={playInk}
-                  style={!isPlaying && { paddingRight: 4.5 }}
+                  style={playGlyph.glyph === 'play' && { paddingRight: 4.5 }}
                 />
               )}
             </Pressable>
@@ -1862,6 +1951,7 @@ export default function PlayerScreen() {
                     size={26}
                     color={repeatActive ? colors.accent : ink}
                   />
+                  <OnDot on={repeatActive} />
                 </Pressable>
               </>
             )}
@@ -1908,6 +1998,7 @@ const styles = themed((colors) => ({
   root: { flex: 1, backgroundColor: colors.background },
   // Darkens the blurred artwork so the white text keeps its contrast whatever
   // the cover is. Tuned by eye: any lighter and pale covers wash the title out.
+  nextBleed: { position: 'absolute', opacity: 0, borderRadius: 0 },
   coverScrim: { ...StyleSheet.absoluteFill, backgroundColor: colors.coverWash },
   // Horizontal padding lives in each section (not here): so the slider can
   // overshoot its internal margin without the ScrollView clipping the thumb.
@@ -1980,6 +2071,8 @@ const styles = themed((colors) => ({
   // Carousel panels are absolute (usePaneStyle positions them); the row that
   // reserves the cover art slot is sized inline, since it's dynamic now.
   coverPane: { position: 'absolute', top: 0, left: 0 },
+  // A styled cover cuts its own corners.
+  squareCover: { borderRadius: 0, borderWidth: 0 },
   jamOverCover: { position: 'absolute', alignSelf: 'center' },
   // Lyrics overlay on top of the cover frame: same height (set inline, it
   // follows the cover) and horizontally centered (coverWrap is wider than the

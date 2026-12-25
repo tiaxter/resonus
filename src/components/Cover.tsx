@@ -1,7 +1,7 @@
 /** Square cover art with placeholder when no image. */
 import Icon from '@/components/Icon';
 import { Image, type ImageContentFit, type ImageStyle } from 'expo-image';
-import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { AppState, StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native';
 
 import { CACHED_COVER, COVER } from '@/api/data';
@@ -29,6 +29,9 @@ export function useCoverRadius(size: number): number {
   return coverRadius(useSettings((s) => s.coverCorners), size);
 }
 
+/** Drawn in place of a station's logo that is not there. */
+const RADIO_ART = require('../../assets/images/placeholders/radio.webp');
+
 interface Props {
   uri?: string;
   size: number;
@@ -36,7 +39,7 @@ interface Props {
   rounded?: boolean;
   /** Fade when loading/switching the image (ms). 0 for instant changes. */
   transition?: number;
-  /** Placeholder icon when no image (e.g. radio). */
+  /** Placeholder icon when no image. A station (`radio`) gets a drawing. */
   placeholderIcon?: keyof typeof Icon.glyphMap;
   /**
    * How the artwork fills its square. Defaults to `cover` (fills and crops),
@@ -321,6 +324,38 @@ export function useSettledSource(
   return { shown, onDisplay };
 }
 
+/**
+ * Covers that have already faded in once, which do not do it again.
+ *
+ * The view loads its picture afresh whenever its screen is put back on the
+ * window (coming back to a tab, reopening an album), and it faded every time:
+ * a page of covers going blank and coming back, over pictures already in
+ * memory. A view that is up is told as its screen goes away and not before:
+ * changing the fade makes the view load its picture again.
+ */
+const fadedOnce = new Map<string, true>();
+
+function useFadedOnce(uri: string | undefined): { done: boolean; onDisplay: () => void } {
+  const [doneFor, setDoneFor] = useState(() => (uri && fadedOnce.has(uri) ? uri : undefined));
+  // A row given another cover starts over, before the new one is asked for.
+  const [last, setLast] = useState(uri);
+  if (last !== uri) {
+    setLast(uri);
+    setDoneFor(uri && fadedOnce.has(uri) ? uri : undefined);
+  }
+  // Layout, which is what a frozen screen cleans up on its way out.
+  useLayoutEffect(
+    () => () => {
+      if (uri && fadedOnce.has(uri)) setDoneFor(uri);
+    },
+    [uri],
+  );
+  const onDisplay = useCallback(() => {
+    if (uri && !fadedOnce.has(uri)) cacheWrite(fadedOnce, uri, true, MEMO_CAP);
+  }, [uri]);
+  return { done: !!uri && doneFor === uri, onDisplay };
+}
+
 export function Cover({
   uri,
   size,
@@ -373,8 +408,11 @@ export function Cover({
     };
   }, [uri]);
   const shown = cacheOnly ? (cached && cached.uri === uri ? cached.path : undefined) : uri;
+  /** Still asking the cache: a drawing now would flash before the cover. */
+  const looking = cacheOnly && !failed && cached?.uri !== uri;
   const imageRef = useRef<Image>(null);
   const redraw = useRedrawOnReturn(imageRef, shown);
+  const faded = useFadedOnce(transition > 0 ? shown : undefined);
   const corner = useCoverRadius(size);
   const borderRadius = rounded ? radius.pill : corner;
   // On the light page a white or pale cover had no edge at all and ran into
@@ -393,6 +431,7 @@ export function Cover({
             backgroundColor: colors.surfaceHighlight,
             alignItems: 'center',
             justifyContent: 'center',
+            overflow: 'hidden',
           },
           style as StyleProp<ViewStyle>,
         ]}
@@ -401,7 +440,11 @@ export function Cover({
             grey as a Home tile or a sheet, so on those it is the icon or
             nothing, and dimmer than this it read as a picture that had failed
             rather than one that was never there. */}
-        <Icon name={placeholderIcon} size={size * 0.4} color={colors.textSecondary} />
+        {placeholderIcon !== 'radio' ? (
+          <Icon name={placeholderIcon} size={size * 0.4} color={colors.textSecondary} />
+        ) : looking ? null : (
+          <Image source={RADIO_ART} style={StyleSheet.absoluteFill} contentFit="cover" />
+        )}
       </View>
     );
   }
@@ -412,10 +455,13 @@ export function Cover({
       source={{ uri: shown }}
       style={[{ width: size, height: size, borderRadius }, edge, style as StyleProp<ImageStyle>]}
       contentFit={contentFit}
-      transition={transition}
+      transition={faded.done ? 0 : transition}
       recyclingKey={shown}
       autoplay={animate}
-      onDisplay={redraw.onDisplay}
+      onDisplay={() => {
+        redraw.onDisplay();
+        faded.onDisplay();
+      }}
       onLoad={(e) => {
         if (onAnimatedDetected && uri) onAnimatedDetected(uri, !!e.source?.isAnimated);
       }}

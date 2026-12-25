@@ -12,23 +12,23 @@
  */
 import { useQuery } from '@tanstack/react-query';
 import { useLocalSearchParams } from 'expo-router';
+import { useMemo } from 'react';
 import { View } from 'react-native';
 
 import { getArtist } from '@/api/data';
 import { AlbumRowsSkeleton } from '@/components/AlbumRowsSkeleton';
 import { Message } from '@/components/Message';
-import { RadioArt, radioArt } from '@/components/RadioCard';
+import { RadioHeader, radioPage, useRadioInks } from '@/components/RadioCard';
 import { openRadioMenu } from '@/components/RadioMenuSheet';
 import { SuggestedTracks } from '@/components/SuggestedTracks';
-import { TOPBAR_H, TrackListView } from '@/components/TrackListView';
-import { tintForMode } from '@/hooks/useDominantColor';
-import { useInsets } from '@/hooks/useInsets';
+import { TrackListView } from '@/components/TrackListView';
 import { useScreenSize } from '@/hooks/useScreenSize';
 import { songsLabel, useT } from '@/i18n';
 import { haptic } from '@/lib/haptics';
-import { buildRadioDef, radioTracks } from '@/lib/radioBuild';
+import { buildRadioDef, radioShown, radioTracks, radioWanted } from '@/lib/radioBuild';
 import { currentSong, usePlayerStore } from '@/store/player';
 import { useRadios, type RadioDef } from '@/store/radios';
+import { useUnwantedKey } from '@/store/ratings';
 import { useSettings } from '@/store/settings';
 import { useToast } from '@/store/toast';
 import { themed, useTheme, useThemeMode } from '@/theme';
@@ -49,12 +49,12 @@ export default function ArtistRadioScreen() {
   // mounted while you are on another one, out of reach of anything else.
   useTheme();
   const { width } = useScreenSize();
-  const insets = useInsets();
   // The colour was read in whichever appearance the radio was built under;
   // the header takes it in this one, as an album's does.
   const mode = useThemeMode();
   const { id } = useLocalSearchParams<{ id: string }>();
   const radioId = id ?? '';
+  const inks = useRadioInks(radioId);
   const t = useT();
   const toast = useToast((s) => s.show);
   const playQueue = usePlayerStore((s) => s.playQueue);
@@ -105,11 +105,19 @@ export default function ArtistRadioScreen() {
     staleTime: Number.POSITIVE_INFINITY,
     retry: 1,
   });
-  const tracks = def?.tracks?.length ? def.tracks : (tracksQuery.data ?? []);
+  const unwanted = useUnwantedKey();
+  const list = def?.tracks?.length ? def.tracks : tracksQuery.data;
+  // Its list is kept, and something in it may have been rated low since.
+  const tracks = useMemo(
+    () => (def && list ? radioWanted(def, list) : []),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [def, list, unwanted],
+  );
+  const shown = def && radioShown(def);
 
   const title = def ? t('{artist} Radio', { artist: def.seed.name }) : '';
   const href = `/artist-radio/${radioId}`;
-  const similarNames = def?.similar
+  const similarNames = shown?.similar
     .slice(0, 3)
     .map((a) => a.name)
     .join(', ');
@@ -141,7 +149,7 @@ export default function ArtistRadioScreen() {
         similarNames ? t('With {artists} and more', { artists: similarNames }) : undefined
       }
       meta={tracks.length > 0 ? songsLabel(tracks.length, lang) : undefined}
-      accentColor={def ? tintForMode(radioArt(def).color, mode, true) : undefined}
+      accentColor={def ? radioPage(inks.paper, mode) : undefined}
       onMenu={def && tracks.length > 0 ? () => openRadioMenu(def, tracks) : undefined}
       songs={tracks}
       currentId={playing?.id}
@@ -149,18 +157,18 @@ export default function ArtistRadioScreen() {
       wideCover={{
         height: coverH,
         render: (w, h) =>
-          def ? (
-            <RadioArt def={def} width={w} cropHeight={h} padTop={insets.top + TOPBAR_H} bare />
+          shown ? (
+            <RadioHeader def={shown} width={w} height={h} />
           ) : (
             <View style={[styles.placeholder, { width: w, height: h }]} />
           ),
       }}
       emptyState={emptyState}
       footer={
-        tracks.length > 0 && def ? (
+        tracks.length > 0 && shown ? (
           <SuggestedTracks
             songs={tracks}
-            related={[def.seed.name, ...def.similar.map((a) => a.name)]}
+            related={[shown.seed.name, ...shown.similar.map((a) => a.name)]}
             subtitle={t('Based on the tracks in this radio')}
             addLabel={t('Add to queue')}
             onAdd={async (song) => {

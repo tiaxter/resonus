@@ -1,6 +1,9 @@
 /** Artist detail, Spotify-style: large header, actions, sections. */
+import { DownloadButton, DownloadMeta } from '@/components/HeaderDownload';
 import Icon from '@/components/Icon';
+import { OnDot } from '@/components/OnDot';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { Image as ExpoImage } from 'expo-image';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Link, useFocusEffect, useLocalSearchParams, useRouter } from 'expo-router';
 import { setStatusBarStyle } from 'expo-status-bar';
@@ -10,6 +13,7 @@ import {
   ActivityIndicator,
   Animated,
   FlatList,
+  Image,
   Pressable,
   StyleSheet,
   Text,
@@ -47,11 +51,14 @@ import { useDownloadMessage } from '@/hooks/useDownloadMessage';
 import { useFavoriteIds } from '@/hooks/useFavoriteIds';
 import { useInsets } from '@/hooks/useInsets';
 import { useT } from '@/i18n';
+import { useIsSource } from '@/hooks/useIsSource';
 import { splitArtistAlbums } from '@/lib/artistAlbums';
+import { knownArtist } from '@/lib/known';
 import { groupArtistAlbums, RELEASE_GROUP_TITLE } from '@/lib/releaseGroups';
 import { listPerf } from '@/lib/listPerf';
 import { useAuthStore } from '@/store/auth';
 import { anyDownloads, groupDownloadState, useDownloads } from '@/store/downloads';
+import { usePlaying } from '@/store/jam';
 import { currentSong, usePlayerStore } from '@/store/player';
 import { usePlaylistPicker } from '@/store/playlistPicker';
 import { useSettings } from '@/store/settings';
@@ -119,8 +126,8 @@ export default function ArtistScreen() {
   const playing = usePlayerStore(currentSong);
   const playQueue = usePlayerStore((s) => s.playQueue);
   const showListArtwork = useSettings((s) => s.showListArtwork);
-  const isPlaying = usePlayerStore((s) => s.isPlaying);
-  const sourceHref = usePlayerStore((s) => s.sourceHref);
+  const isPlaying = usePlaying();
+  const isCurrentArtistQueue = useIsSource(`/artist/${id}`);
   const togglePlay = usePlayerStore((s) => s.toggle);
   const playerShuffle = usePlayerStore((s) => s.shuffle);
   const [bioExpanded, setBioExpanded] = useState(false);
@@ -243,9 +250,10 @@ export default function ArtistScreen() {
   });
   // Which circle shows: the actions row's own until the bar reaches it, so
   // Android's overscroll stretch takes it along with the row, then the copy
-  // over the bar, on the same spot at the switch (see TrackListView).
+  // over the bar, on the same spot at the switch and whole before
+  // the other starts to go (see TrackListView).
   const slotOpacity = scrollY.interpolate({
-    inputRange: [behindAt - 1, behindAt],
+    inputRange: [behindAt, behindAt + 1],
     outputRange: [1, 0],
     extrapolate: 'clamp',
   });
@@ -265,11 +273,18 @@ export default function ArtistScreen() {
     }
   }, [behindAt]);
 
-  const { data, isLoading, isError, refetch } = useQuery({
+  const { data: fresh, isLoading, isError, refetch } = useQuery({
     queryKey: ['artist', id],
     queryFn: () => getArtist(id),
     enabled: canFetch && !!id,
   });
+  // Until it answers, what the list it was opened from already said: the
+  // photo and the name are up from the first frame.
+  const [preview] = useState(() => {
+    const artist = fresh ? undefined : knownArtist(id);
+    return artist ? { artist, albums: [] as Album[] } : undefined;
+  });
+  const data = fresh ?? (isError ? undefined : preview);
   const name = data?.artist.name;
 
   // The artist's own `coverArt`, not their id, and it is worth the wait for
@@ -315,7 +330,7 @@ export default function ArtistScreen() {
   // does refresh on starring (getArtist's `starred` becomes stale).
   const favArtistIds = useFavoriteIds(canFetch, 'artist');
 
-  if (isLoading) {
+  if (isLoading && !data) {
     return (
       <View style={styles.center}>
         <ActivityIndicator color={colors.accent} />
@@ -323,11 +338,17 @@ export default function ArtistScreen() {
     );
   }
 
-  if (isError || !data) {
+  // Offline, somebody with nothing of theirs on the phone comes back with no
+  // name and no records: a blank page whose play button had nothing to play.
+  const absent = !!fresh && !fresh.artist.name && fresh.albums.length === 0;
+  if (isError || !data || absent) {
     return (
       <View style={styles.center}>
         <BackButton />
-        <Message text={t("Couldn't load the artist.")} onRetry={() => refetch()} />
+        <Message
+          text={absent ? t('Not available offline') : t("Couldn't load the artist.")}
+          onRetry={absent ? undefined : () => refetch()}
+        />
       </View>
     );
   }
@@ -335,9 +356,7 @@ export default function ArtistScreen() {
   const top = topSongs ?? [];
   // The header play button doubles as play/pause when the queue currently
   // playing is this artist's (Spotify-style); otherwise it starts the popular
-  // tracks. `sourceHref` identifies the context regardless of how it started
-  // (the play button and shuffle both set it).
-  const isCurrentArtistQueue = sourceHref === `/artist/${id}`;
+  // tracks (`isCurrentArtistQueue`).
   // Read out here rather than inside `onPressPlay`: the queue takes a name, and
   // `data` is only known to be there in this scope.
   const artistName = data.artist.name;
@@ -437,7 +456,7 @@ export default function ArtistScreen() {
 
   async function startDownload() {
     if (!pending) return;
-    await downloadArtist(id, pending, albums);
+    await downloadArtist(id, pending, albums, name);
     // Without this notice the download ends silently: the button goes back to
     // its normal icon (here there's no "downloaded" state to show it) and, if
     // everything was already downloaded, `downloadGroup` exits without doing
@@ -558,14 +577,24 @@ export default function ArtistScreen() {
             accessibilityLabel={t('View image')}
             onPress={() => setPhotoOpen(true)}
           >
-            <Animated.Image
-              source={{ uri: headerUri }}
+            <Animated.View
               style={[
                 styles.headerImg,
                 { width: screenW, height: headerH, transform: [{ translateY: imgTranslate }] },
               ]}
-              resizeMode="cover"
-            />
+            >
+              {/* The small one from the list it was opened from, already on
+                  the phone, until the large one is over it. */}
+              {data.artist.coverArt ? (
+                <ExpoImage
+                  source={{ uri: coverArtUrl(data.artist.coverArt, COVER.card) }}
+                  style={StyleSheet.absoluteFill}
+                  contentFit="cover"
+                  cachePolicy="memory-disk"
+                />
+              ) : null}
+              <Image source={{ uri: headerUri }} style={StyleSheet.absoluteFill} resizeMode="cover" />
+            </Animated.View>
           </Pressable>
           {/* Both sit on top of the photo and neither is there to be touched:
               without this they take the tap and it never reaches the image. */}
@@ -608,28 +637,12 @@ export default function ArtistScreen() {
           {/* Locally no: what's here is already on the device. Same criteria
               (and same look) as the album and playlist header. */}
           {!offline && albums.length > 0 ? (
-            <Pressable
-              hitSlop={10}
-              accessibilityRole="button"
-              accessibilityLabel={t('Download')}
+            <DownloadButton
+              status={download.status}
+              progress={download.progress}
+              gathering={gathering}
               onPress={onDownloadPress}
-              style={styles.downloadWrap}
-            >
-              {gathering || download.status === 'active' ? (
-                <>
-                  <ActivityIndicator size="small" color={colors.accent} />
-                  {/* Gathering the songs there's no percentage to give yet: progress
-                      only exists when the group is already downloading. */}
-                  {download.status === 'active' ? (
-                    <Text style={[styles.downloadProgress, { color: colors.accent }]}>
-                      {Math.round(download.progress * 100)}%
-                    </Text>
-                  ) : null}
-                </>
-              ) : (
-                <Icon name="arrow-down-circle-outline" size={26} color={colors.textSecondary} />
-              )}
-            </Pressable>
+            />
           ) : null}
           {albums.length > 0 ? (
             <Pressable
@@ -646,6 +659,8 @@ export default function ArtistScreen() {
               <Icon name="ellipsis-horizontal" size={26} color={colors.text} />
             </Pressable>
           ) : null}
+          {/* Last, so nothing moves to make room: there is no line of text up here. */}
+          <DownloadMeta groupKey={`artist:${id}`} style={styles.downloadFigures} short />
           <View style={{ flex: 1 }} />
           {/* Shuffle sits right next to Play, both on the right (Spotify-style). */}
           <Pressable
@@ -657,7 +672,10 @@ export default function ArtistScreen() {
             {shuffling ? (
               <ActivityIndicator size="small" color={colors.text} />
             ) : (
-              <Icon name="shuffle" size={26} color={shuffleActive ? colors.accent : colors.text} />
+              <>
+                <Icon name="shuffle" size={26} color={shuffleActive ? colors.accent : colors.text} />
+                <OnDot on={shuffleActive} />
+              </>
             )}
           </Pressable>
           {/* What the button does while it is still in the header: laid out
@@ -894,6 +912,7 @@ export default function ArtistScreen() {
               </Pressable>
               <View style={styles.ratingRow}>
                 <StarRating
+                  kind="artist"
                   id={data.artist.id}
                   rating={data.artist.userRating}
                   size={34}
@@ -1086,15 +1105,6 @@ const styles = themed((colors) => ({
     paddingVertical: spacing.md,
   },
   // Same as the album/playlist header, so the button is the same.
-  downloadWrap: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: spacing.xs,
-  },
-  downloadProgress: {
-    fontSize: fontSize.xs,
-    fontWeight: '500',
-  },
   playButton: {
     backgroundColor: colors.accent,
     width: PLAY_SIZE,
@@ -1180,4 +1190,5 @@ const styles = themed((colors) => ({
     fontSize: fontSize.md,
     fontWeight: '500',
   },
+  downloadFigures: { fontSize: fontSize.sm, fontWeight: '500' },
 }));

@@ -135,11 +135,11 @@ export default function FavoritesScreen() {
         : t('{n} removed from favorites', { n: sel.length }),
       t('Undo'),
       {
-        commit: () => {
-          Promise.all(sel.map((s) => unstar(s.id)))
-            .catch(() => useToast.getState().show(t("Couldn't complete the action")))
-            .finally(() => queryClient.invalidateQueries({ queryKey: ['starred'] }));
-        },
+        commit: () =>
+          Promise.all(sel.map((s) => unstar(s.id))).catch(() =>
+            useToast.getState().show(t("Couldn't complete the action")),
+          ),
+        refresh: () => void queryClient.invalidateQueries({ queryKey: ['starred'] }),
         undo: () => {
           if (prev) queryClient.setQueryData(['starred'], prev);
           else queryClient.invalidateQueries({ queryKey: ['starred'] });
@@ -199,7 +199,7 @@ export default function FavoritesScreen() {
         addAction={{ label: t('Add to favorites'), onPress: () => router.push('/favorites-add') }}
         download={
           !offline && displaySongs.length > 0
-            ? { ...download, onPress: onDownloadPress }
+            ? { ...download, groupKey: 'favorites', onPress: onDownloadPress }
             : undefined
         }
         selection={{

@@ -31,7 +31,9 @@ const SCOPED_KEYS = [
   'resonus.settings',
   'resonus.settings.ratingShown',
   'resonus.pins',
+  'resonus.playlistFolders',
   'resonus.lastPlayed',
+  'resonus.recentPlaylists',
   'resonus.autodl',
   'resonus.localFavorites',
   'resonus.localPlaylists',
@@ -106,6 +108,12 @@ export async function deleteProfileData(auth: SubsonicAuth): Promise<void> {
   // id means nothing to another account, so the queues of a deleted profile
   // would come back as songs it cannot play.
   await remove(`${FileSystem.documentDirectory}${savedQueuesFile(scope)}`);
+
+  // The ratings read from the server.
+  await remove(`${FileSystem.documentDirectory}ratings-${scope}.json`);
+
+  // The downloads it had not finished.
+  await remove(`${FileSystem.documentDirectory}download-jobs/${scope}.json`);
 
   // What was changed offline and never reached the server.
   await remove(`${FileSystem.documentDirectory}offline-queue/${scope}.json`);

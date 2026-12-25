@@ -49,18 +49,31 @@ import { siblingLrcUri } from '@/lib/localLyrics';
 import * as Db from '@/lib/downloadsDb';
 import type { DlAlbum } from '@/lib/downloadsDb';
 import { netTally, note, timed } from '@/lib/perfLog';
+import { oneAtATime } from '@/lib/oneAtATime';
 import { queryClient } from '@/lib/query';
 import { primaryUrl } from '@/lib/serverUrls';
 import { isManualOffline } from '@/api/netGate';
 import { profileScopeId, useAuthStore } from './auth';
+import {
+  dropAllJobs,
+  dropJob,
+  endJob,
+  jobScope,
+  loadDownloadJobs,
+  startJob,
+  useDownloadJobs,
+} from './downloadJobs';
 import { useLibraryMirror } from './libraryMirror';
+import { useNetworkType } from './networkType';
 import { useSettings } from './settings';
 import { useToast } from './toast';
+import { type DownloadJob, planDownload } from '@/lib/downloadJobs';
 import {
   clearDownloadRecords,
   downloadedBytes,
   downloadedForChannel,
   dropDownloads,
+  getChannel,
   listAllEpisodes,
   listDownloads,
   saveDownload,
@@ -73,6 +86,7 @@ interface EpisodeSource {
   id: string;
   url?: string;
   channelId: string;
+  title?: string;
 }
 
 const ROOT_DIR = FileSystem.documentDirectory + 'downloads/';
@@ -145,6 +159,7 @@ class TransferError extends Error {
 }
 
 interface GroupProgress {
+  /** Over the whole list, with the songs that were already on the phone. */
   done: number;
   total: number;
   /** Fraction (0..1) of the current file, so the progress bar advances between songs. */
@@ -290,7 +305,8 @@ export async function getDownloadsCatalog(): Promise<DownloadsCatalog> {
 export async function getDownloadShelf(): Promise<Omit<DownloadsCatalog, 'songs'>> {
   const dir = activeServerDir();
   if (!dir) return { albums: [], artists: [] };
-  if (!cachedShelf || cachedForDir !== dir) {
+  let shelf = cachedForDir === dir ? cachedShelf : null;
+  if (!shelf) {
     if (!shelfReading || shelfReading.dir !== dir) {
       shelfReading = {
         dir,
@@ -302,23 +318,28 @@ export async function getDownloadShelf(): Promise<Omit<DownloadsCatalog, 'songs'
         }),
       };
     }
+    const reading = shelfReading;
     try {
-      cachedShelf = await shelfReading.work;
+      shelf = await reading.work;
+      // Unless the catalog changed while it was being read: that one is old.
+      if (shelfReading === reading) {
+        cachedShelf = shelf;
+        cachedForDir = dir;
+      }
     } finally {
-      if (shelfReading?.dir === dir) shelfReading = null;
+      if (shelfReading === reading) shelfReading = null;
     }
-    cachedForDir = dir;
   }
   // Always (not just on build): clearLocalCatalog() empties the global cover
   // index and downloaded covers need to be re-registered.
-  for (const a of cachedShelf.albums) {
+  for (const a of shelf.albums) {
     registerCover(a.id, a.coverUri);
     // Under the server's id, so a song from the mirror or the queue finds its
     // own picture too, not only the catalog's rows (#214).
     for (const [id, uri] of Object.entries(a.trackCovers ?? {})) registerCover(id, uri);
   }
-  for (const a of cachedShelf.artists) registerCover(a.id, a.coverUri);
-  return cachedShelf;
+  for (const a of shelf.artists) registerCover(a.id, a.coverUri);
+  return shelf;
 }
 
 /** Does the active account have downloads? A count, not the catalog. */
@@ -423,6 +444,7 @@ export async function noteDownloadedAlbum(
   const dir = activeServerDir();
   if (!dir) return;
   const files = useDownloads.getState().files;
+  await refileOpened(dir, album, songs.filter((s) => !!files[s.id])).catch(() => {});
   const albumCover = album.coverArt ?? album.id;
   // On an ordinary record this comes out empty: no read and no request.
   const own = songs.flatMap((s) =>
@@ -434,6 +456,15 @@ export async function noteDownloadedAlbum(
   } catch {
     // Best effort: the album screen has already been drawn.
   }
+}
+
+/** The same songs, downloaded under an id this album no longer has. */
+async function refileOpened(dir: string, album: Album, downloaded: Song[]): Promise<void> {
+  if (downloaded.length === 0 || downloaded.some((s) => s.albumId !== album.id)) return;
+  const old = await Db.otherAlbumsHolding(dir, album.id, downloaded.map((s) => s.id));
+  if (old.length === 0) return;
+  await Db.refileAlbums(dir, new Map(old.map((id) => [id, album.id])));
+  resetCatalogCache();
 }
 
 /** Written once the sweep has gone through a profile's downloads. */
@@ -532,6 +563,20 @@ export async function albumHasDownloads(albumId: string): Promise<boolean> {
   return Db.albumHasSongs(dir, albumId);
 }
 
+/** Albums the server gave a new id to: one of each offline, downloads included. */
+export async function settleMovedAlbums(): Promise<void> {
+  const dir = activeServerDir();
+  if (!dir) return;
+  let any = false;
+  await useLibraryMirror.getState().settleMoved(async (moved) => {
+    // Another profile came in meanwhile: these ids are not in its catalog.
+    if (activeServerDir() !== dir) throw new Error('profile changed');
+    await Db.refileAlbums(dir, moved);
+    any = true;
+  });
+  if (any) invalidate();
+}
+
 /** Drops the in-memory view of the catalog, without asking anyone to re-read. */
 function resetCatalogCache() {
   cachedShelf = null;
@@ -545,6 +590,7 @@ function resetCatalogCache() {
 
 function invalidate() {
   resetCatalogCache();
+  useDownloads.setState((s) => ({ revision: s.revision + 1 }));
   // Offline the whole library IS this catalog, so every list has to be asked
   // again. Online none of it comes from here — the server answers those, and
   // the "downloaded" mark on a row reads this store directly, which is already
@@ -941,6 +987,8 @@ interface DownloadsState {
    * (see the library mirror) would decide it wrong.
    */
   hydrated: boolean;
+  /** Goes up each time the catalog has changed: a download ended, or was deleted. */
+  revision: number;
   hydrate: () => Promise<void>;
   downloadAlbum: (album: Album, songs: Song[]) => Promise<void>;
   downloadPlaylist: (playlist: Playlist, songs: Song[]) => Promise<void>;
@@ -949,7 +997,7 @@ interface DownloadsState {
    * and albums already: the artist screen only has the album list, so
    * the caller is the one who already fetched them.
    */
-  downloadArtist: (artistId: string, songs: Song[], albums: Album[]) => Promise<void>;
+  downloadArtist: (artistId: string, songs: Song[], albums: Album[], name?: string) => Promise<void>;
   /** Downloads all favorite songs (group 'favorites'). */
   /** Every song of a genre, gathered by the screen that asks (see the genre page). */
   downloadGenre: (genre: string, songs: Song[]) => Promise<void>;
@@ -959,6 +1007,10 @@ interface DownloadsState {
   downloadSongs: (songs: Song[]) => Promise<void>;
   /** Stops an ongoing group download (already downloaded items are kept). */
   cancelDownload: (groupKey: string) => void;
+  /** Starts again one that failed or was cut short, for the songs it still owes. */
+  retryDownload: (groupKey: string) => Promise<void>;
+  /** Takes up what was cut short: the app closed, the Wi-Fi or the server gone. */
+  resumeDownloads: () => Promise<void>;
   /** Deletes files for those songs and removes them from the catalog. */
   deleteSongs: (songIds: string[]) => Promise<void>;
   /**
@@ -1089,9 +1141,53 @@ export const useDownloads = create<DownloadsState>((set, get) => {
    * `podcast:`/`episode:` — disjoint by construction, see the call sites.
    */
   const claimed = new Set<string>();
+  /** The files being written, across groups. */
+  const writing = oneAtATime();
+  /** One more song of the group that did not have to be downloaded. */
+  const countOne = (groupKey: string) =>
+    set((st) => {
+      const cur = st.active[groupKey];
+      return cur
+        ? { active: { ...st.active, [groupKey]: { ...cur, done: cur.done + 1, fraction: 0 } } }
+        : st;
+    });
+
+  /** Says it, with a way to try again right there. */
+  const sayFailed = (groupKey: string, message: string) =>
+    useToast
+      .getState()
+      .show(message, { label: tg('Retry'), run: () => void get().retryDownload(groupKey) });
+
+  /** The playlist also exists in the local profile, with its server ids. */
+  async function keepPlaylist(p: NonNullable<DownloadJob['playlist']>): Promise<void> {
+    const downloadedIds = p.songIds.filter((id) => get().files[id]);
+    if (downloadedIds.length === 0) return;
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    await require('@/lib/localQueries').upsertLocalPlaylist(
+      `dl_${p.id}`,
+      p.name,
+      downloadedIds,
+      p.comment,
+    );
+  }
+
+  async function runJob(job: DownloadJob): Promise<void> {
+    if (job.episodes) {
+      await downloadPodcastGroup(job.key, job.episodes, job.title, job.wifiOnly, job.total);
+      queryClient.invalidateQueries({ queryKey: ['podcastDownloads'] });
+      return;
+    }
+    await downloadGroup(job.key, job.songs, job.albums, job);
+    if (job.playlist) await keepPlaylist(job.playlist);
+  }
 
   /** Downloads a group of songs and updates catalog + progress. */
-  async function downloadGroup(groupKey: string, songs: Song[], albums: Album[]): Promise<void> {
+  async function downloadGroup(
+    groupKey: string,
+    songs: Song[],
+    albums: Album[],
+    about: Pick<DownloadJob, 'title' | 'cover' | 'playlist' | 'total'> = {},
+  ): Promise<void> {
     const { auth, offline } = useAuthStore.getState();
     if (!auth) return;
     // A download is a transfer, and offline mode makes none. It goes through
@@ -1103,13 +1199,16 @@ export const useDownloads = create<DownloadsState>((set, get) => {
     if (get().active[groupKey] || claimed.has(groupKey)) return; // already in progress
     // No duplicates (a playlist may have the same song twice) nor
     // already downloaded, radio songs (url), or songs already local.
-    const seen = new Set<string>();
-    const pending = songs.filter((s) => {
-      if (get().files[s.id] || s.url || s.localUri || seen.has(s.id)) return false;
-      seen.add(s.id);
-      return true;
-    });
-    if (pending.length === 0) return;
+    const { files } = get();
+    const { pending, done, total } = planDownload(
+      songs,
+      (s) => (s.url ? null : !!files[s.id] || !!s.localUri),
+      about.total,
+    );
+    if (pending.length === 0) {
+      dropJob(jobScope(), groupKey); // it owed songs that have arrived some other way
+      return;
+    }
 
     // Claimed before the first await below, and released in its `finally`:
     // nothing between the guard and here suspends, so a second call for the
@@ -1125,9 +1224,21 @@ export const useDownloads = create<DownloadsState>((set, get) => {
     }
 
     const dir = serverDir(auth);
-    set((st) => ({ active: { ...st.active, [groupKey]: { done: 0, total: pending.length, fraction: 0 } } }));
+    const jobs = hashKey(`${primaryUrl(auth)}|${auth.username}`);
+    const failed = new Set<string>();
+    let onData = false;
+    set((st) => ({ active: { ...st.active, [groupKey]: { done, total, fraction: 0 } } }));
 
     try {
+      const albumIds = new Set(pending.map((s) => s.albumId));
+      await startJob(jobs, {
+        key: groupKey,
+        ...about,
+        cover: about.cover ?? pending[0].coverArt ?? pending[0].albumId,
+        songs: pending,
+        total,
+        albums: albums.filter((a) => albumIds.has(a.id)),
+      });
       await FileSystem.makeDirectoryAsync(`${dir}files/`, { intermediates: true }).catch(() => {});
 
       // The cover and album entry are downloaded the first time one of their
@@ -1249,10 +1360,14 @@ export const useDownloads = create<DownloadsState>((set, get) => {
           });
           set((st) => {
             const cur = st.active[groupKey];
+            // Another profile may be in by now, and this file is not its own.
+            const mine = activeServerDir() === dir;
             return {
-              files: { ...st.files, [song.id]: file },
+              files: mine ? { ...st.files, [song.id]: file } : st.files,
               dlBitRates:
-                dlBitRate != null ? { ...st.dlBitRates, [song.id]: dlBitRate } : st.dlBitRates,
+                mine && dlBitRate != null
+                  ? { ...st.dlBitRates, [song.id]: dlBitRate }
+                  : st.dlBitRates,
               active: cur
                 ? { ...st.active, [groupKey]: { ...cur, done: cur.done + 1, fraction: 0 } }
                 : st.active,
@@ -1300,9 +1415,7 @@ export const useDownloads = create<DownloadsState>((set, get) => {
         }
       };
 
-      let failed = 0;
       let next = 0;
-      let onData = false;
       // As many workers as slots at most: more would only queue up on the way in.
       const workers = Array.from({ length: Math.min(maxSlots(), pending.length) }, async () => {
         while (next < pending.length) {
@@ -1322,16 +1435,24 @@ export const useDownloads = create<DownloadsState>((set, get) => {
               if (cancelling.has(groupKey)) break;
               await ensureAlbum(song);
               if (cancelling.has(groupKey)) break; // may have stopped during the cover
-              await fetchSong(song);
+              // Another group with this song got to it since this one started. Asked here,
+              // with no wait left before the transfer.
+              if (activeServerDir() === dir && get().files[song.id]) {
+                countOne(groupKey);
+                break;
+              }
+              if ((await writing.run(`${dir}${song.id}`, () => fetchSong(song))) === 'shared') {
+                countOne(groupKey);
+              }
               break; // done
             } catch (e) {
               // A stop is not a failure; the toast already says it stopped.
               if (cancelling.has(groupKey)) break;
               const status = e instanceof TransferError ? e.status : undefined;
               if (attempt === ATTEMPTS || !worthRetrying(status)) {
-                failed++;
+                failed.add(song.id);
                 // The first few only: the report keeps 30 events (#328).
-                if (failed <= 3) noteFailure(auth, song, e);
+                if (failed.size <= 3) noteFailure(auth, song, e);
                 break;
               }
             } finally {
@@ -1353,8 +1474,10 @@ export const useDownloads = create<DownloadsState>((set, get) => {
         useToast.getState().show(tg('Download stopped'));
       } else if (onData) {
         useToast.getState().show(tg('Connect to Wi-Fi to download'));
-      } else if (failed > 0) {
-        useToast.getState().show(tg("{n} songs couldn't be downloaded", { n: failed }));
+      } else if (failed.size > 0 && useAuthStore.getState().offline) {
+        useToast.getState().show(tg('Waiting for connection'));
+      } else if (failed.size > 0) {
+        sayFailed(groupKey, tg("{n} songs couldn't be downloaded", { n: failed.size }));
       } else {
         // Confirmation on finish (the initial "Downloading…" doesn't say when it ends).
         useToast
@@ -1366,6 +1489,13 @@ export const useDownloads = create<DownloadsState>((set, get) => {
           );
       }
     } finally {
+      endJob(jobs, groupKey, {
+        stopped: cancelling.has(groupKey),
+        // With the server gone everything left fails at once, and none of it is
+        // the songs' fault.
+        cutShort: onData || (failed.size > 0 && useAuthStore.getState().offline),
+        failed,
+      });
       claimed.delete(groupKey);
       cancelling.delete(groupKey);
       activeTasks.delete(groupKey);
@@ -1386,7 +1516,9 @@ export const useDownloads = create<DownloadsState>((set, get) => {
   async function downloadPodcastGroup(
     groupKey: string,
     episodes: EpisodeSource[],
+    title?: string,
     wifiOnly = false,
+    whole?: number,
   ): Promise<void> {
     // A podcast download never touches the server: the bytes come from the
     // publisher. Automatic offline (server down) may still download; only a
@@ -1396,13 +1528,16 @@ export const useDownloads = create<DownloadsState>((set, get) => {
     // `claimed`, not `active`, answers "already in progress" — see `downloadGroup`.
     if (get().active[groupKey] || claimed.has(groupKey)) return; // already in progress
     // No duplicates, nothing already on disk, nothing without an address.
-    const seen = new Set<string>();
-    const pending = episodes.filter((e) => {
-      if (get().files[e.id] || !e.url || seen.has(e.id)) return false;
-      seen.add(e.id);
-      return true;
-    });
-    if (pending.length === 0) return;
+    const { files } = get();
+    const { pending, done, total } = planDownload(
+      episodes,
+      (e) => (files[e.id] ? true : e.url ? false : null),
+      whole,
+    );
+    if (pending.length === 0) {
+      dropJob(podcastScope(), groupKey);
+      return;
+    }
 
     // Claimed before the first await, released in the `finally` below and in
     // the branch that starts nothing — same as in `downloadGroup`, whose
@@ -1417,9 +1552,23 @@ export const useDownloads = create<DownloadsState>((set, get) => {
     }
 
     const dir = podcastFileDir();
-    set((st) => ({ active: { ...st.active, [groupKey]: { done: 0, total: pending.length, fraction: 0 } } }));
+    // Whose they are: the profile may change before the last one lands.
+    const scope = podcastScope();
+    const jobs = scope;
+    const failed = new Set<string>();
+    let onData = false;
+    set((st) => ({ active: { ...st.active, [groupKey]: { done, total, fraction: 0 } } }));
 
     try {
+      await startJob(jobs, {
+        key: groupKey,
+        title,
+        songs: [],
+        total,
+        albums: [],
+        episodes: pending.map((e) => ({ id: e.id, url: e.url, channelId: e.channelId, title: e.title })),
+        wifiOnly,
+      });
       await FileSystem.makeDirectoryAsync(dir, { intermediates: true }).catch(() => {});
 
       const tasks = new Set<ReturnType<typeof FileSystem.createDownloadResumable>>();
@@ -1455,11 +1604,11 @@ export const useDownloads = create<DownloadsState>((set, get) => {
           const bytes = Number(header(res?.headers, 'content-length')) || (await fileSize(file));
           // Persisted on completion: if the app dies mid-show, finished episodes
           // survive a restart.
-          await saveDownload(podcastScope(), ep, file, bytes);
+          await saveDownload(scope, ep, file, bytes);
           set((st) => {
             const cur = st.active[groupKey];
             return {
-              files: { ...st.files, [ep.id]: file },
+              files: podcastScope() === scope ? { ...st.files, [ep.id]: file } : st.files,
               active: cur
                 ? { ...st.active, [groupKey]: { ...cur, done: cur.done + 1, fraction: 0 } }
                 : st.active,
@@ -1473,9 +1622,7 @@ export const useDownloads = create<DownloadsState>((set, get) => {
         }
       };
 
-      let failed = 0;
       let next = 0;
-      let onData = false;
       const workers = Array.from({ length: Math.min(maxSlots(), pending.length) }, async () => {
         while (next < pending.length) {
           if (cancelling.has(groupKey) || onData) break; // stop requested by user
@@ -1489,13 +1636,19 @@ export const useDownloads = create<DownloadsState>((set, get) => {
             await takeSlot();
             try {
               if (cancelling.has(groupKey)) break;
-              await fetchEpisode(ep);
+              if (podcastScope() === scope && get().files[ep.id]) {
+                countOne(groupKey);
+                break;
+              }
+              if ((await writing.run(`${dir}${ep.id}`, () => fetchEpisode(ep))) === 'shared') {
+                countOne(groupKey);
+              }
               break; // done
             } catch (e) {
               if (cancelling.has(groupKey)) break;
               const status = e instanceof TransferError ? e.status : undefined;
               if (attempt === ATTEMPTS || !worthRetrying(status)) {
-                failed++;
+                failed.add(ep.id);
                 break;
               }
             } finally {
@@ -1512,8 +1665,10 @@ export const useDownloads = create<DownloadsState>((set, get) => {
         useToast.getState().show(tg('Download stopped'));
       } else if (onData) {
         useToast.getState().show(tg('Connect to Wi-Fi to download'));
-      } else if (failed > 0) {
-        useToast.getState().show(tg("{n} episodes couldn't be downloaded", { n: failed }));
+      } else if (failed.size > 0 && !useNetworkType.getState().connected) {
+        useToast.getState().show(tg('Waiting for connection'));
+      } else if (failed.size > 0) {
+        sayFailed(groupKey, tg("{n} episodes couldn't be downloaded", { n: failed.size }));
       } else {
         useToast.getState().show(
           pending.length === 1
@@ -1522,6 +1677,13 @@ export const useDownloads = create<DownloadsState>((set, get) => {
         );
       }
     } finally {
+      endJob(jobs, groupKey, {
+        stopped: cancelling.has(groupKey),
+        // With the server gone everything left fails at once, and none of it is
+        // the songs' fault.
+        cutShort: onData || (failed.size > 0 && !useNetworkType.getState().connected),
+        failed,
+      });
       claimed.delete(groupKey);
       cancelling.delete(groupKey);
       activeTasks.delete(groupKey);
@@ -1558,6 +1720,7 @@ export const useDownloads = create<DownloadsState>((set, get) => {
     dlBitRates: {},
     active: {},
     hydrated: false,
+    revision: 0,
 
     hydrate: async () => {
       // Which run this is. Restoring the session re-runs this while the first
@@ -1603,7 +1766,7 @@ export const useDownloads = create<DownloadsState>((set, get) => {
         // absent, not the app without its server downloads.
       }
       if (run !== hydrateRun) return;
-      set({ files, hydrated: true });
+      set((s) => ({ files, hydrated: true, revision: s.revision + 1 }));
       // Not on the way in: it may fetch pictures, though only ever once.
       if (active) setTimeout(() => void sweepTrackCovers(), 20_000);
       // The bitrates come after, on their own: nothing on the way in reads
@@ -1627,15 +1790,18 @@ export const useDownloads = create<DownloadsState>((set, get) => {
     },
 
     downloadAlbum: async (album, songs) => {
-      await downloadGroup(`album:${album.id}`, songs, [album]);
+      await downloadGroup(`album:${album.id}`, songs, [album], {
+        title: album.name,
+        cover: album.coverArt ?? album.id,
+      });
     },
 
-    downloadArtist: async (artistId, songs, albums) => {
-      await downloadGroup(`artist:${artistId}`, songs, albums);
+    downloadArtist: async (artistId, songs, albums, name) => {
+      await downloadGroup(`artist:${artistId}`, songs, albums, { title: name });
     },
 
     downloadSong: async (song) => {
-      await downloadGroup(`song:${song.id}`, [song], [albumFromSong(song)]);
+      await downloadGroup(`song:${song.id}`, [song], [albumFromSong(song)], { title: song.title });
     },
 
     downloadSongs: async (songs) => {
@@ -1656,37 +1822,39 @@ export const useDownloads = create<DownloadsState>((set, get) => {
         const al = albumFromSong(s);
         if (!byId.has(al.id)) byId.set(al.id, al);
       }
-      await downloadGroup(`playlist:${playlist.id}`, songs, Array.from(byId.values()));
-      // The playlist also exists in the local profile, with its server ids.
-      const downloadedIds = songs.map((s) => s.id).filter((id) => get().files[id]);
-      if (downloadedIds.length > 0) {
-        // eslint-disable-next-line @typescript-eslint/no-require-imports
-        await require('@/lib/localQueries').upsertLocalPlaylist(
-          `dl_${playlist.id}`,
-          playlist.name,
-          downloadedIds,
-          playlist.comment,
-        );
-      }
+      const kept = {
+        id: playlist.id,
+        name: playlist.name,
+        comment: playlist.comment,
+        songIds: songs.map((x) => x.id),
+      };
+      await downloadGroup(`playlist:${playlist.id}`, songs, Array.from(byId.values()), {
+        title: playlist.name,
+        cover: playlist.coverArt,
+        playlist: kept,
+      });
+      await keepPlaylist(kept);
     },
 
     downloadPodcast: async (channelId) => {
       // The database, not the screen: a show only half loaded still
       // downloads completely.
       const episodes = await listAllEpisodes(podcastScope(), channelId);
-      await downloadPodcastGroup(`podcast:${channelId}`, episodes);
+      const channel = await getChannel(podcastScope(), channelId).catch(() => undefined);
+      await downloadPodcastGroup(`podcast:${channelId}`, episodes, channel?.title);
       queryClient.invalidateQueries({ queryKey: ['podcastDownloads'] });
     },
 
     downloadPodcastEpisode: async (episode) => {
       // Its own group, so a stop on one episode doesn't disturb another.
-      await downloadPodcastGroup(`episode:${episode.id}`, [episode]);
+      await downloadPodcastGroup(`episode:${episode.id}`, [episode], episode.title);
       queryClient.invalidateQueries({ queryKey: ['podcastDownloads'] });
     },
 
     autoDownloadEpisodes: async (channelId, episodes) => {
       if (await onMobileData()) return;
-      await downloadPodcastGroup(`podcast:${channelId}`, episodes, true);
+      const channel = await getChannel(podcastScope(), channelId).catch(() => undefined);
+      await downloadPodcastGroup(`podcast:${channelId}`, episodes, channel?.title, true);
       queryClient.invalidateQueries({ queryKey: ['podcastDownloads'] });
     },
 
@@ -1713,7 +1881,7 @@ export const useDownloads = create<DownloadsState>((set, get) => {
       // Keyed by name, which is what a genre is: the servers give it no id of
       // their own that every backend agrees on, and it is what the screen is
       // routed by.
-      await downloadGroup(`genre:${genre}`, songs, Array.from(byId.values()));
+      await downloadGroup(`genre:${genre}`, songs, Array.from(byId.values()), { title: genre });
     },
 
     downloadFavorites: async (songs) => {
@@ -1727,11 +1895,38 @@ export const useDownloads = create<DownloadsState>((set, get) => {
     },
 
     cancelDownload: (groupKey) => {
-      if (!get().active[groupKey]) return;
+      if (!get().active[groupKey]) {
+        dropJob(jobScope(), groupKey); // failed, or waiting its turn
+        return;
+      }
       cancelling.add(groupKey);
       // Aborts what is currently downloading (doesn't wait for it to finish).
       const tasks = activeTasks.get(groupKey);
       if (tasks) for (const t of tasks) void t.cancelAsync().catch(() => {});
+    },
+
+    retryDownload: async (groupKey) => {
+      const job = useDownloadJobs.getState().byScope[jobScope()]?.[groupKey];
+      if (job) await runJob(job);
+    },
+
+    resumeDownloads: async () => {
+      // Before the catalog is read everything looks missing.
+      if (!get().hydrated || isManualOffline()) return;
+      const scope = jobScope();
+      await loadDownloadJobs(scope);
+      const waiting = Object.values(useDownloadJobs.getState().byScope[scope] ?? {}).filter(
+        (j) => !j.failed && !claimed.has(j.key),
+      );
+      if (waiting.length === 0) return;
+      const onData = await onMobileData();
+      if (onData && useSettings.getState().downloadWifiOnly) return;
+      const { auth, offline } = useAuthStore.getState();
+      if (jobScope() !== scope) return;
+      for (const job of waiting) {
+        if (job.episodes ? job.wifiOnly && onData : !auth || offline) continue;
+        void runJob(job).catch(() => {});
+      }
     },
 
     deleteSongs: async (songIds) => {
@@ -1825,6 +2020,9 @@ export const useDownloads = create<DownloadsState>((set, get) => {
     },
 
     clearAll: async () => {
+      // What is on its way would land after everything else had gone.
+      for (const key of Object.keys(get().active)) get().cancelDownload(key);
+      await dropAllJobs();
       await locked(async () => {
         // The databases are closed before their directory goes, or the handles
         // would outlive the files they are pointing at.
